@@ -6,6 +6,7 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
+from .config import COMPLETE, SCRAPE_MODES
 from .store import Store
 
 CASE_CSV = ["cnr", "kind", "parent_cnr", "case_number", "case_type", "court_name", "filing_number", "filing_date_iso",
@@ -67,37 +68,70 @@ def _cell(v: Any) -> Any:
 
 def export_all(store: Store, out_dir: str, kind: Optional[str] = None) -> Dict[str, Any]:
     os.makedirs(os.path.join(out_dir, "json"), exist_ok=True)
+    metadata = store.run_metadata()
+    mode = metadata.get("scrape_mode", COMPLETE)
+    excluded = SCRAPE_MODES[mode].excluded
+    if excluded:
+        metadata = dict(metadata, excluded=list(excluded))
+        with open(os.path.join(out_dir, "capture.json"), "w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=2)
     cases, hearings, orders, parties, ias, index = [], [], [], [], [], []
     for cnr in store.case_cnrs(kind):
         d = store.get_case(cnr)
         with open(os.path.join(out_dir, "json", f"{cnr}.json"), "w", encoding="utf-8") as f:
             json.dump(d, f, indent=1, ensure_ascii=False)
-        cases.append(_flat_case(d))
+        flat = _flat_case(d)
+        if excluded:
+            flat.update(scrape_mode=mode, mode_complete=d.get("mode_complete"),
+                        coverage=json.dumps(d.get("coverage") or {}, ensure_ascii=False))
+            for section, columns in (("hearings", ("n_hearings", "vb_links", "vb_fetched")),
+                                     ("orders", ("n_orders", "pdf_links", "pdf_saved")),
+                                     ("parties", ("n_petitioners", "n_respondents")),
+                                     ("ack", ("ack_fetched",)), ("processes", ("n_processes",)),
+                                     ("main_matters", ("n_main_matters",))):
+                if section in excluded:
+                    for col in columns:
+                        flat[col] = None
+        cases.append(flat)
         hearings += d["hearings"]
         orders += d["orders"]
         ias += _ia_rows(d)
         parties += d["petitioners"] + d["respondents"]
-        index.append({"cnr": cnr, "case_number": d.get("case_number"), "complete": d.get("complete"),
-                      "hearings": len(d["hearings"]), "orders": len(d["orders"])})
+        entry = {"cnr": cnr, "case_number": d.get("case_number"), "complete": d.get("complete"),
+                 "hearings": len(d["hearings"]), "orders": len(d["orders"])}
+        if excluded:
+            entry.update(scrape_mode=mode, mode_complete=d.get("mode_complete"), coverage=d.get("coverage"))
+            for section in ("hearings", "orders"):
+                if section in excluded:
+                    entry[section] = None
+        index.append(entry)
     with open(os.path.join(out_dir, "json", "index.json"), "w", encoding="utf-8") as f:
         json.dump(index, f, indent=1)
-    _write_csv(os.path.join(out_dir, "cases.csv"), CASE_CSV, cases)
-    _write_csv(os.path.join(out_dir, "hearings.csv"), HEARING_CSV, hearings)
-    _write_csv(os.path.join(out_dir, "orders.csv"), ORDER_CSV, orders)
-    _write_csv(os.path.join(out_dir, "ia.csv"), IA_CSV, ias)
-    _write_csv(os.path.join(out_dir, "parties.csv"), PARTY_CSV, parties)
+    tables = [
+        ("cases", CASE_CSV + (["scrape_mode", "mode_complete", "coverage"] if excluded else []), cases),
+        ("hearings", HEARING_CSV + (["proceedings_status"] if excluded else []), hearings),
+        ("orders", ORDER_CSV + (["classification", "judgment_date", "pdf_status"] if excluded else []), orders),
+        ("ia", IA_CSV, ias), ("parties", PARTY_CSV, parties),
+    ]
+    omitted = {"ia" if section == "interim_applications" else section for section in excluded}
+    tables = [table for table in tables if table[0] not in omitted]
+    for name, cols, rows in tables:
+        _write_csv(os.path.join(out_dir, name + ".csv"), cols, rows)
     xlsx = None
     try:
         import openpyxl
         wb = openpyxl.Workbook()
         wb.remove(wb.active)
-        for name, cols, rows in (("cases", CASE_CSV, cases), ("hearings", HEARING_CSV, hearings),
-                                 ("orders", ORDER_CSV, orders), ("ia", IA_CSV, ias),
-                                 ("parties", PARTY_CSV, parties)):
+        for name, cols, rows in tables:
             ws = wb.create_sheet(name)
             ws.append(cols)
             for r in rows:
                 ws.append([_cell(r.get(c)) for c in cols])
+        if excluded:
+            ws = wb.create_sheet("capture")
+            ws.append(["Scrape mode", mode])
+            ws.append(["Excluded", ", ".join(excluded)])
+            ws.append(["Failed cases", metadata.get("failed_final", 0)])
         xlsx = os.path.join(out_dir, "cases.xlsx")
         wb.save(xlsx)
     except ImportError:

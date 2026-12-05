@@ -14,6 +14,8 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
+from .config import COMPLETE, SCRAPE_MODES
+
 HEAD_FILL = "1F3B57"
 HEAD_FONT = "FFFFFF"
 LABEL_FILL = "EEF2F6"
@@ -82,6 +84,10 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
     wb = Workbook()
     wb.remove(wb.active)
     c = case
+    scope = SCRAPE_MODES[c.get("scrape_mode", COMPLETE)]
+    excluded = set(scope.excluded)
+    completion = ("Complete for selected mode" if c.get("mode_complete") else
+                  "Yes" if c.get("complete") == 1 else "NO — see Provenance")
     title = c.get("case_number") or c.get("cnr")
     pet = "; ".join(p.get("name", "") for p in c.get("petitioners", []))
     res = "; ".join(p.get("name", "") for p in c.get("respondents", []))
@@ -148,18 +154,19 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
         ("Registration date", c.get("registration_date")), ("e-Filing number / date",
                                                              f"{c.get('efiling_number') or '—'} / {c.get('efiling_date') or '—'}"),
         ("__section__", "Status"),
-        ("Case status", c.get("case_status") + (f"  (Sub stage: {sub})" if sub else "")),
+        ("Case status", (c.get("case_status") or "") + (f"  (Sub stage: {sub})" if sub else "")),
         ("Nature of disposal", c.get("nature_of_disposal")), ("First hearing date", c.get("first_hearing_date")),
         ("Decision date", c.get("decision_date")), ("Next hearing date", c.get("next_hearing_date") or "—"),
         ("Case stage", c.get("case_stage") or "—"), ("Court number and judge", c.get("court_number_and_judge")),
         ("__section__", "Parties"),
         ("Petitioner(s)", pet), ("Respondent(s)", res),
         ("__section__", "Summary"),
-        ("Hearings", len(c.get("hearings", []))), ("Orders / judgments", len(c.get("orders", []))),
+        ("Hearings", "Excluded" if "hearings" in excluded else len(c.get("hearings", []))),
+        ("Orders / judgments", "Excluded" if "orders" in excluded else len(c.get("orders", []))),
         ("PDF pages", sum((o.get("pages") or 0) for o in c.get("orders", []))),
-        ("Interim applications", len(c.get("interim_applications") or [])),
+        ("Interim applications", "Excluded" if "interim_applications" in excluded else len(c.get("interim_applications") or [])),
         ("Main matter(s)", "; ".join(f"{m.get('case_no')} ({m.get('main_cnr')})" for m in c.get("main_matters", [])) or "—"),
-        ("Record complete", "Yes" if c.get("complete") == 1 else "NO — see Provenance"),
+        ("Record complete", completion),
     ])
 
     prow = []
@@ -171,7 +178,7 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
 
     hrow = []
     for h in sorted(c.get("hearings", []), key=lambda x: x.get("seq") or 0):
-        biz = h.get("business_text") or ("(no business link on the site)" if not h.get("vb_args") else "")
+        biz = h.get("business_text") or h.get("proceedings_status") or ("(no business link on the site)" if not h.get("vb_args") else "")
         hrow.append([h.get("seq"), h.get("business_on_date"), h.get("hearing_date"), h.get("purpose"), h.get("judge"),
                      biz, h.get("next_purpose"), h.get("next_hearing_date")])
     table_sheet("Hearings", f"Hearings, oldest first ({len(hrow)})",
@@ -181,13 +188,19 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
     orow, trows = [], []
     for o in c.get("orders", []):
         path = _find_pdf(o, run_dir)
-        link = Link("Open PDF", "file:///" + path.replace(os.sep, "/")) if path else "file not found locally"
-        orow.append([o.get("seq"), o.get("section"), o.get("number"), o.get("order_date"), o.get("description"),
-                     o.get("pages"), len(o.get("text") or ""), "yes" if o.get("needs_ocr") else "no", link, o.get("sha256")])
+        pdf_status = o.get("pdf_status")
+        link = Link("Open PDF", "file:///" + path.replace(os.sep, "/")) if path else (
+            pdf_status if pdf_status and pdf_status != "captured" else "file not found locally")
+        row = [o.get("seq"), o.get("section"), o.get("number"), o.get("order_date"), o.get("description"),
+               o.get("pages"), len(o.get("text") or ""), "yes" if o.get("needs_ocr") else "no", link, o.get("sha256")]
+        if excluded:
+            row.extend((o.get("classification"), o.get("judgment_date"), pdf_status))
+        orow.append(row)
         trows.append(o)
     table_sheet("Orders", f"Orders and judgments ({len(orow)})",
                 [("#", 5), ("Section", 22), ("No.", 6), ("Date", 12), ("Description", 40), ("Pages", 7),
-                 ("Text chars", 10), ("Needs OCR", 10), ("PDF", 12), ("SHA-256", 24)], orow)
+                 ("Text chars", 10), ("Needs OCR", 10), ("PDF", 12), ("SHA-256", 24)]
+                + ([("Classification", 16), ("Judgment date", 14), ("PDF status", 14)] if excluded else []), orow)
 
     ws = wb.create_sheet("Order Text")
     ws["A1"] = "Full text of each order (extracted from the PDF)"
@@ -231,7 +244,7 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
 
     mm = c.get("main_matters", [])
     kv_sheet("Provenance", "Provenance and completeness", [
-        ("Record complete", "Yes" if c.get("complete") == 1 else "NO"),
+        ("Record complete", completion if excluded else "Yes" if c.get("complete") == 1 else "NO"),
         ("Business links fetched", f"{c.get('vb_fetched')}/{c.get('vb_links')}"),
         ("PDFs saved", f"{c.get('pdf_saved')}/{c.get('pdf_links')}"),
         ("Acknowledgement fetched", f"{c.get('ack_fetched')}/{c.get('ack_expected')}"),
@@ -241,6 +254,18 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
         ("Requests for this case", c.get("requests")), ("Seconds for this case", c.get("elapsed_s")),
         ("Source", "services.ecourts.gov.in (eCourts District Courts portal)"),
     ])
+    if excluded:
+        for section, sheets in (("parties", ("Parties",)), ("hearings", ("Hearings",)),
+                                ("orders", ("Orders", "Order Text")), ("interim_applications", ("IA",)),
+                                ("acts", ("Acts & Processes",)), ("ack", ("Acknowledgement",))):
+            if section in excluded:
+                for name in sheets:
+                    del wb[name]
+        if "acts" not in excluded and "processes" in excluded:
+            wb["Acts & Processes"].delete_rows(start, 2)
+            wb["Acts & Processes"].title = "Acts"
+        kv_sheet("Capture", "Capture scope", [("Mode", scope.label)] +
+                 [(label.replace("_", " ").capitalize(), value) for label, value in c.get("coverage", {}).items()])
     for ws in wb.worksheets:
         ws.sheet_view.showGridLines = False
         ws.page_setup.orientation = "landscape"

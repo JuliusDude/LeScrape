@@ -6,6 +6,8 @@ Milestones are listed newest first. Commit IDs identify the corresponding source
 
 <!-- Add user-facing changes here as they land. -->
 
+- Select capture scope with --scrape-mode. Specialized exports identify exclusions. Use a new output directory to switch scope.
+
 - V2 supports selective capture and preserves comprehensive snapshots. Resume with the same scope.
 
 - Added spreadsheet analysis for each capture run. Filter cases, drill into pivot totals and distributions, compare decision times and pending-case ages, and explore hearings and orders. Save named views in your browser or export filtered rows and visible columns as CSV with run and capture dates.

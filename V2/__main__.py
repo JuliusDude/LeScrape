@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 
-from .config import Config, Location, SearchSpec
+from .config import COMPLETE, SCRAPE_MODES, Config, Location, SearchSpec
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-block-min", type=float, default=30.0, help="abort (exit 3) after this many blocked minutes")
     r.add_argument("--out", default="V2/output/run")
     r.add_argument("--resume", action="store_true", help="skip cases already complete in the DB")
+    r.add_argument("--scrape-mode", choices=SCRAPE_MODES, default=COMPLETE,
+                   help="capture scope (default: complete); use the same mode when resuming an output")
     r.add_argument("--follow-main-matters", action="store_true")
     r.add_argument("--no-pdfs", action="store_true")
     r.add_argument("--no-raw", action="store_true", help="do not keep gzip raw responses")
@@ -65,27 +67,35 @@ def main(argv=None) -> int:
             print(EasyOcrSolver().solve(f.read()))
         return 0
     if args.cmd == "export":
+        from contextlib import closing
         from .export import export_all
         from .store import Store
-        st = Store(os.path.join(args.out, "ecourts.db"))
-        print(json.dumps(export_all(st, args.out), indent=2))
+        with closing(Store(os.path.join(args.out, "ecourts.db"))) as st:
+            print(json.dumps(export_all(st, args.out), indent=2))
         return 0
 
     from .captcha import make_solver
     from .export import export_all
     from .pipeline import Pipeline
+    from .store import CaptureModeMismatch
     cfg = Config(max_rps=args.max_rps, workers=args.workers, limit=args.limit, resume=args.resume,
                  follow_main_matters=args.follow_main_matters, fetch_pdfs=not args.no_pdfs,
                  store_raw=not args.no_raw, captcha_attempts=args.captcha_attempts, auto_tune=args.auto_tune,
-                 start_rps=args.start_rps, max_block_min=args.max_block_min)
+                 start_rps=args.start_rps, max_block_min=args.max_block_min, scrape_mode=args.scrape_mode)
     loc = Location(args.state, args.dist, args.complex, args.est)
     spec = SearchSpec(args.case_type, args.year, args.status)
     pipe = Pipeline(cfg, loc, spec, args.out, solver=make_solver(args.solver, cfg.captcha_length))
-    summary = pipe.run()
-    print(json.dumps(summary, indent=2))
-    if not args.no_export:
-        print(json.dumps(export_all(pipe.store, args.out)))
-    return exit_code(summary)
+    try:
+        summary = pipe.run()
+        print(json.dumps(summary, indent=2))
+        if not args.no_export:
+            print(json.dumps(export_all(pipe.store, args.out)))
+        return exit_code(summary)
+    except CaptureModeMismatch as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        pipe.store.close()
 
 
 if __name__ == "__main__":

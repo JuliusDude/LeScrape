@@ -59,6 +59,14 @@ python -m V2 ocr path/to/captcha.png                     # diagnostic
 python -m unittest discover -s V2/tests -t .             # offline tests (~15 s, includes one real-OCR test)
 ```
 
+Use `--scrape-mode complete` (default), `--scrape-mode case_hearings`, or
+`--scrape-mode final_judgments`. Hearing mode captures case details and proceedings.
+Judgment mode uses explicit portal order labels, keeps uncertain entries as metadata, and downloads
+PDFs only for identified final orders or judgments. Cases can complete in judgment mode when the portal
+lists no final document, or when the identified document has no PDF link.
+Use the same mode and output directory with `--resume`. To change modes, use a new output directory.
+Specialized exports add `capture.json`, scope and availability fields, and columns for mode-specific status.
+
 Output dir: `ecourts.db` (SQLite, WAL), `pdfs/<sha[:2]>/<sha>.pdf`, `summary.json` (throughput, retries, recoveries, failed CNRs),
 `json/<CNR>.json` (nested, everything incl. hearing business text, PDF text and `interim_applications[].business`), `json/index.json`,
 `cases.csv`, `hearings.csv`, `orders.csv`, `ia.csv` (one row per IA business entry), `parties.csv`, `cases.xlsx` (if openpyxl). Exit code 2 if any case is still incomplete.

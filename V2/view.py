@@ -14,6 +14,7 @@ import os
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from .config import COMPLETE, SCRAPE_MODES
 from .parsers import to_iso
 
 E = html.escape
@@ -88,10 +89,12 @@ def render(case: Dict[str, Any], run_dir: str = "", *, pdf_url=None) -> str:
     pet = "; ".join(p.get("name", "") for p in c.get("petitioners", []))
     res = "; ".join(p.get("name", "") for p in c.get("respondents", []))
     complete = c.get("complete") == 1
+    scope = SCRAPE_MODES[c.get("scrape_mode", COMPLETE)]
+    excluded = set(scope.excluded)
     flags = c.get("flags") or {}
     warn = list(c.get("warnings") or []) + [f"missing: {m}" for m in (c.get("missing") or [])]
     if flags:
-        warn += [f"{k}: {v}" for k, v in flags.items()]
+        warn += [f"{k}: {v}" for k, v in flags.items() if k != "capture"]
 
     hearings = c.get("hearings", [])
     orders = c.get("orders", [])
@@ -123,7 +126,8 @@ def render(case: Dict[str, Any], run_dir: str = "", *, pdf_url=None) -> str:
     procs = [[p.get("seq"), p.get("process_id"), p.get("title"), _date(p.get("date"), p.get("date_iso"))]
              for p in c.get("processes", [])]
     parts.append(_section("Acts", _table(["#", "Act", "Section (as shown)"], acts), len(acts), "acts")
-                 + _section("Processes", _table(["#", "Process ID", "Title", "Date"], procs), len(procs)))
+                 + (_section("Processes", _table(["#", "Process ID", "Title", "Date"], procs), len(procs))
+                    if "processes" not in excluded else ""))
 
     mm = c.get("main_matters", [])
     mm_rows = [[m.get("seq"), m.get("case_no"), m.get("main_cnr"),
@@ -174,13 +178,19 @@ def render(case: Dict[str, Any], run_dir: str = "", *, pdf_url=None) -> str:
             href = "file:///" + path.replace(os.sep, "/") if path else ""
         else:
             href = pdf_url(o)
-        link = (f'<a href="{E(href)}">Open PDF</a>' if href
+        pdf_status = o.get("pdf_status")
+        link = (f'<a href="{E(href)}">Open PDF</a>' if href else
+                f'<span class="na">PDF {E(pdf_status)}</span>' if pdf_status and pdf_status != "captured"
                 else '<span class="na">PDF file not found locally</span>')
+        classification = [("Classification", o["classification"].replace("_", " ")),
+                          ("Judgment date", o.get("judgment_date"))] if o.get("classification") else []
         o_html.append(
             f'<article class="order"><header><strong>{E(o.get("section") or "Order")}</strong> · Order {_v(o.get("number"))}'
             f' · {_v(_date(o.get("order_date"), o.get("order_date_iso")))}</header>'
             + _kv([("Description", o.get("description")), ("Pages", o.get("pages")), ("Size (bytes)", o.get("size")),
-                   ("SHA-256", o.get("sha256")), ("Needs OCR", "yes" if o.get("needs_ocr") else "no")])
+                   ("SHA-256", o.get("sha256")),
+                   ("Needs OCR", ("yes" if o.get("needs_ocr") else "no")
+                    if pdf_status in (None, "captured") else None)] + classification)
             + f'<p>{link}</p><details><summary>Order text ({len(o.get("text") or "")} characters)</summary>'
               f'<pre>{E(o.get("text") or "")}</pre></details></article>')
     parts.append(_section("Orders and judgments", "".join(o_html) or '<p class="na">None.</p>', len(orders), "orders"))
@@ -189,8 +199,16 @@ def render(case: Dict[str, Any], run_dir: str = "", *, pdf_url=None) -> str:
     parts.append(_section("Acknowledgement (cause title)", _kv(sorted((ack.get("fields") or {}).items())) if ack else
                           '<p class="na">Not fetched.</p>', None, "ack"))
 
+    if excluded:
+        omitted = {"ia" if section == "interim_applications" else "main" if section == "main_matters" else section
+                   for section in excluded}
+        parts = [part for part in parts if not any(f'id="{section}"' in part for section in omitted)]
+        nav = [(anchor, title) for anchor, title in nav if anchor not in omitted]
+        parts.insert(0, _section("Capture scope", _kv(
+            [("Mode", scope.label)] +
+            [(label.replace("_", " ").capitalize(), value) for label, value in c.get("coverage", {}).items()])))
     parts.append(_section("Provenance and completeness", _kv([
-        ("Complete", "yes" if complete else "NO"),
+        ("Complete case snapshot", "yes" if complete else "no") if excluded else ("Complete", "yes" if complete else "NO"),
         ("Business links fetched", _ratio(c, "vb_fetched", "vb_links")),
         ("PDFs saved", _ratio(c, "pdf_saved", "pdf_links")),
         ("Acknowledgement", _ratio(c, "ack_fetched", "ack_expected")),
@@ -201,11 +219,16 @@ def render(case: Dict[str, Any], run_dir: str = "", *, pdf_url=None) -> str:
         None, "prov"))
 
     status_badge = (f'<span class="badge ok">complete</span>' if complete else '<span class="badge bad">incomplete</span>')
+    if c.get("mode_complete"):
+        status_badge = '<span class="badge ok">complete for selected mode</span>'
     navhtml = "".join(f'<a href="#{a}">{E(t)}</a>' for a, t in nav)
     summary = (f'<div class="stats"><div><b>{len(hearings)}</b><span>hearings</span></div>'
                f'<div><b>{len(orders)}</b><span>orders</span></div>'
                f'<div><b>{sum((o.get("pages") or 0) for o in orders)}</b><span>PDF pages</span></div>'
                f'<div><b>{len(c.get("petitioners", [])) + len(c.get("respondents", []))}</b><span>parties</span></div></div>')
+    if excluded:
+        summary = ""
+    parties = f"<p>{E(pet)} <em>vs</em> {E(res)}</p>" if "parties" not in excluded else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{E(title)}</title>
@@ -236,7 +259,7 @@ details summary{{cursor:pointer;color:var(--accent)}}.warn{{color:var(--warn)}}a
 @media (max-width:640px){{.kv th{{width:42%}}}}
 </style></head><body><div class="wrap">
 <header class="top"><h1>{E(title)} {status_badge}</h1>
-<p>{E(pet)} <em>vs</em> {E(res)}</p><p>CNR {E(c.get("cnr",""))} · {E(c.get("court_name") or "")} · {E(c.get("case_status") or "")}{(" · " + E(c.get("case_sub_stage"))) if c.get("case_sub_stage") else ""}</p></header>
+{parties}<p>CNR {E(c.get("cnr",""))} · {E(c.get("court_name") or "")} · {E(c.get("case_status") or "")}{(" · " + E(c.get("case_sub_stage"))) if c.get("case_sub_stage") else ""}</p></header>
 {summary}<nav>{navhtml}</nav>
 {"".join(parts)}
 </div></body></html>"""
