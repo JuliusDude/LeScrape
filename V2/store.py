@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
+from .config import COMPLETE
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs(
   run_id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT, args_json TEXT, summary_json TEXT);
@@ -84,6 +86,11 @@ CHILD_TABLES = ["parties", "acts", "processes", "main_matters", "hearings", "ord
                 "interim_applications", "ia_business"]
 # additive columns on pre-existing DBs (guarded ALTER in Store.__init__)
 CASES_EXTRA_COLS = {"ia_links": "INTEGER", "ia_fetched": "INTEGER"}
+CASE_MODE_SQL = "COALESCE(json_extract(flags_json, '$.capture.mode'), 'complete')"
+
+
+class CaptureModeMismatch(ValueError):
+    """The destination already contains a run with a different capture scope."""
 
 
 def now() -> str:
@@ -166,9 +173,25 @@ class Store:
 
     # ------------------------------------------------------------------ runs / search
     def start_run(self, run_id: str, args: Dict[str, Any]) -> None:
+        mode = args.get("cfg", {}).get("scrape_mode", COMPLETE)
         with self.tx() as c:
+            existing = c.execute(
+                "SELECT 1 FROM runs WHERE COALESCE(json_extract(args_json, '$.cfg.scrape_mode'), 'complete') != ?",
+                (mode,)).fetchone()
+            if existing:
+                raise CaptureModeMismatch(
+                    f"This output contains a different scrape mode. Use its original mode to resume "
+                    f"or choose a fresh --out directory for {mode}.")
             c.execute("INSERT INTO runs(run_id,started_at,args_json) VALUES(?,?,?) ON CONFLICT(run_id) DO NOTHING",
                       (run_id, now(), j(args)))
+
+    def run_metadata(self) -> Dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT args_json, summary_json FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 1").fetchone()
+        if not row:
+            return {}
+        mode = json.loads(row["args_json"] or "{}").get("cfg", {}).get("scrape_mode", COMPLETE)
+        return dict(json.loads(row["summary_json"] or "{}"), scrape_mode=mode)
 
     def finish_run(self, run_id: str, summary: Dict[str, Any]) -> None:
         with self.tx() as c:
@@ -200,8 +223,9 @@ class Store:
                       (run_id, cnr, endpoint, kind, str(message)[:2000], http_status, now()))
 
     # ------------------------------------------------------------------ cases
-    def completed_cnrs(self, kind: str = "searched") -> set:
-        rows = self.conn.execute("SELECT cnr FROM cases WHERE complete=1 AND kind=?", (kind,)).fetchall()
+    def completed_cnrs(self, kind: str = "searched", scrape_mode: str = COMPLETE) -> set:
+        rows = self.conn.execute(f"SELECT cnr FROM cases WHERE complete=1 AND kind=? AND {CASE_MODE_SQL}=?",
+                                 (kind, scrape_mode)).fetchall()
         return {r[0] for r in rows}
 
     def has_case(self, cnr: str) -> bool:
@@ -228,10 +252,13 @@ class Store:
             self.record_error(run_id, cnr, "case", "IncompleteCase", ", ".join(dict.fromkeys(missing)))
             return False
         with self.tx() as c:
-            if meta.get("kind") == "linked" and c.execute(
-                "SELECT 1 FROM cases WHERE cnr=? AND kind='searched' AND complete=1", (cnr,)
-            ).fetchone():
-                return False
+            mode = (meta.get("flags") or {}).get("capture", {}).get("mode", COMPLETE)
+            existing = c.execute(f"SELECT kind, {CASE_MODE_SQL} AS mode FROM cases WHERE cnr=?", (cnr,)).fetchone()
+            if existing:
+                if mode != COMPLETE and existing["mode"] != mode:
+                    return False
+                if existing["mode"] == mode and existing["kind"] == "searched" and meta.get("kind") == "linked":
+                    return False
             for t in reversed(CHILD_TABLES):
                 c.execute(f"DELETE FROM {t} WHERE cnr=?", (cnr,))
             c.execute("DELETE FROM raw_responses WHERE cnr=?", (cnr,))
@@ -322,26 +349,37 @@ class Store:
             tables = ["cases", *CHILD_TABLES, "raw_responses"]
             columns = {table: ",".join(r["name"] for r in c.execute(f"PRAGMA main.table_info({table})")
                                        if r["name"] != "id") for table in tables}
-            rows = c.execute("SELECT cnr, kind, scraped_at FROM capture.cases "
+            case_columns = {r["name"] for r in c.execute("PRAGMA capture.table_info(cases)")}
+            ia_check = "AND COALESCE(ia_links, 0)=COALESCE(ia_fetched, 0) " if "ia_links" in case_columns else ""
+            rows = c.execute(f"SELECT cnr, kind, scraped_at, {CASE_MODE_SQL} AS mode FROM capture.cases "
                              "WHERE run_id=? AND complete=1 AND vb_links=vb_fetched "
                              "AND pdf_links=pdf_saved AND ack_expected=ack_fetched "
-                             "AND ia_links=ia_fetched ORDER BY cnr", (run_id,)).fetchall()
+                             f"{ia_check}ORDER BY cnr", (run_id,)).fetchall()
             written = 0
             for row in rows:
                 cnr = row["cnr"]
                 with self.tx() as tx:
-                    existing = tx.execute("SELECT kind, scraped_at, run_id FROM main.cases WHERE cnr=?",
+                    existing = tx.execute(f"SELECT kind, scraped_at, run_id, {CASE_MODE_SQL} AS mode "
+                                          "FROM main.cases WHERE cnr=?",
                                           (cnr,)).fetchone()
                     if existing:
-                        # Prefer a full search capture, then the most recently scraped version.
-                        old = (existing["kind"] == "searched", existing["scraped_at"], existing["run_id"])
-                        new = (row["kind"] == "searched", row["scraped_at"], run_id)
+                        if row["mode"] != COMPLETE and row["mode"] != existing["mode"]:
+                            continue
+                        old = (existing["mode"] == COMPLETE, existing["kind"] == "searched",
+                               existing["scraped_at"], existing["run_id"])
+                        new = (row["mode"] == COMPLETE, row["kind"] == "searched", row["scraped_at"], run_id)
                         if old >= new:
                             continue
                     tx.execute("DELETE FROM main.cases WHERE cnr=?", (cnr,))
                     for table in tables:
                         cols = columns[table]
-                        tx.execute(f"INSERT INTO main.{table}({cols}) SELECT {cols} "
+                        if table in {"interim_applications", "ia_business"} and not tx.execute(
+                            "SELECT 1 FROM capture.sqlite_master WHERE type='table' AND name=?", (table,)
+                        ).fetchone():
+                            continue
+                        source_cols = cols if table != "cases" else ",".join(
+                            col if col in case_columns else "0" for col in cols.split(","))
+                        tx.execute(f"INSERT INTO main.{table}({cols}) SELECT {source_cols} "
                                    f"FROM capture.{table} WHERE cnr=?", (cnr,))
                 written += 1
             return written
@@ -431,4 +469,14 @@ class Store:
             a = dict(a)
             a["fields"] = json.loads(a.pop("fields_json") or "{}")
         d["ack"] = a
+        capture = (d.get("flags") or {}).get("capture")
+        if capture:
+            d.update(scrape_mode=capture["mode"], mode_complete=bool(d["complete"]), complete=0,
+                     coverage=capture["coverage"])
+            for h in d["hearings"]:
+                h["proceedings_status"] = capture.get("hearing_proceedings", {}).get(str(h["seq"]))
+            for o in d["orders"]:
+                o.update(capture.get("documents", {}).get(str(o["seq"]), {}))
+                if o.get("classification") == "judgment":
+                    o["judgment_date"] = o["order_date"]
         return d

@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import parsers, pdf as pdfmod
 from .captcha import CaptchaSolver
-from .config import Config, Location, SearchSpec
+from .config import CASE_HEARINGS, COMPLETE, FINAL_JUDGMENTS, SCRAPE_MODES, Config, Location, SearchSpec
 from .http import (BadContent, EcourtsError, EcourtsSession, HandshakeError, HttpFailure, RequestsTransport,
                    SessionInvalid)
 from .ratelimit import AutoTune, BlockedAbort, BlockGuard, ConcurrencyGate, Governor, Metrics, RateLimiter
@@ -68,7 +68,7 @@ class CaseScraper:
     def _call(self, endpoint: str, params: Dict[str, Any], raw: List[Dict[str, Any]], cnr: str,
               key: str) -> Dict[str, Any]:
         j = self.s.post_ajax(endpoint, params)
-        if self.cfg.store_raw:
+        if self.cfg.store_raw and (self.cfg.scrape_mode == COMPLETE or endpoint != "home/viewHistory"):
             body = json.dumps({k: v for k, v in j.items() if k != "app_token"}, ensure_ascii=False)
             raw.append({"endpoint": endpoint.split("&")[0], "params": params, "status": j.get("status"),
                         "body": body, "ts": now()})
@@ -108,7 +108,10 @@ class CaseScraper:
         def once():
             j = self._call("home/display_pdf", body, raw, cnr, "order")
             resp = self.s.get(j["order"], validator=lambda r: pdfmod.is_pdf(r.content))
-            return j["order"], pdfmod.save_pdf(resp.content, self.pdf_dir)
+            info = pdfmod.save_pdf(resp.content, self.pdf_dir)
+            if self.cfg.scrape_mode == FINAL_JUDGMENTS and info["error"]:
+                raise BadContent("The downloaded order could not be read as a PDF")
+            return j["order"], info
 
         url, info = self._retry(once)
         o["pdf_url"], o["pdf"], o["fetched"], o["error"] = url, info, True, None
@@ -174,6 +177,81 @@ class CaseScraper:
 
         return ack, missing
 
+    def _select_case_data(self, case, row):
+        """Restrict the parsed overview before fetching or persisting linked details."""
+        mode = self.cfg.scrape_mode
+        if mode == COMPLETE:
+            return {}
+        excluded = list(SCRAPE_MODES[mode].excluded)
+        coverage = {section: "excluded" for section in excluded}
+        capture = {"mode": mode, "coverage": coverage}
+        for section in ("orders", "hearings", "processes", "main_matters", "interim_applications", "extra_sections"):
+            if section in excluded:
+                case[section] = []
+        case["ack_url"] = ""
+        if mode == CASE_HEARINGS:
+            case["details_extra"] = {}
+            case["status_extra"] = {}
+            return {"capture": capture}
+
+        case["case_number"] = case["case_number"] or row.get("case_number")
+        case["case_type"] = case["case_type"] or row.get("case_type")
+        case["court_name"] = case["court_name"] or row.get("court_name")
+        identity = {"cnr", "case_number", "case_type", "case_type_raw", "court_name", "case_status",
+                    "decision_date", "decision_date_iso", "orders"}
+        for key, value in case.items():
+            if key not in identity:
+                case[key] = type(value)() if isinstance(value, (list, dict)) else None
+
+        documents = {}
+        selected = []
+        for order in case["orders"]:
+            classification = parsers.classify_order(order)
+            if classification == "interim":
+                continue
+            status = "uncertain" if classification == "uncertain" else "unavailable"
+            if classification != "uncertain" and not self.cfg.fetch_pdfs:
+                status = "excluded"
+            documents[str(order["seq"])] = {"classification": classification, "pdf_status": status}
+            if status in {"uncertain", "excluded"}:
+                order["pdf_args"] = None
+            selected.append(order)
+        case["orders"] = selected
+        capture["documents"] = documents
+        return {"capture": capture}
+
+    def _capture_coverage(self, case, flags, missing):
+        if not flags:
+            return
+        capture = flags["capture"]
+        coverage = capture["coverage"]
+        coverage["case_information"] = "captured" if all(
+            case.get(key) for key in ("case_number", "case_type", "case_status", "court_name")
+        ) else "unavailable"
+        if capture["mode"] == CASE_HEARINGS:
+            for section, values in (("parties", case["petitioners"] + case["respondents"]),
+                                    ("acts", case["acts"]), ("hearings", case["hearings"])):
+                coverage[section] = "captured" if values else "unavailable"
+            coverage["hearing_proceedings"] = (
+                "failed" if missing else "captured" if any(
+                    (h.get("business") or {}).get("business_text") for h in case["hearings"]
+                ) else "unavailable")
+            capture["hearing_proceedings"] = {
+                str(h["seq"]): ("failed" if h.get("error") else "captured" if
+                               (h.get("business") or {}).get("business_text") else "unavailable")
+                for h in case["hearings"]}
+        else:
+            documents = capture["documents"]
+            labels = {d["classification"] for d in documents.values()}
+            coverage["final_orders_and_judgments"] = (
+                "captured" if labels & {"final_order", "judgment"} else "uncertain" if labels else "unavailable")
+            for order in case["orders"]:
+                document = documents[str(order["seq"])]
+                if order.get("fetched"):
+                    document["pdf_status"] = "captured"
+                elif order.get("error"):
+                    document["pdf_status"] = "failed"
+
     # -- main entry
     def scrape(self, row: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Returns [main bundle, *linked bundles]. Only complete bundles can be committed."""
@@ -187,13 +265,16 @@ class CaseScraper:
         cnr = case["cnr"]
         if cnr0 and cnr != cnr0:
             raise EcourtsError(f"CNR on page ({cnr}) differs from search row ({cnr0})")
+        flags = self._select_case_data(case, row)
         ack, missing = self._fetch_details(case, raw)
+        self._capture_coverage(case, flags, missing)
         meta = {"kind": "searched", "elapsed_s": round(time.monotonic() - t0, 3),
                 "requests": self.s.stats["requests"] - req0, "missing": missing, "complete": not missing,
-                "search_case_number": row.get("case_number"), "search_parties": row.get("parties"), "flags": {}}
+                "search_case_number": row.get("case_number"), "flags": flags,
+                "search_parties": row.get("parties") if self.cfg.scrape_mode != FINAL_JUDGMENTS else None}
         bundles = [{"case": case, "ack": ack, "raw": raw, "meta": meta}]
 
-        if self.cfg.follow_main_matters:
+        if self.cfg.follow_main_matters and self.cfg.scrape_mode == COMPLETE:
             for m in case["main_matters"]:
                 mc = m.get("cnr")
                 if not mc:
@@ -292,14 +373,18 @@ class Pipeline:
         res = run_search(session, self.solver, self.loc, self.spec, self.cfg,
                              debug_dir=os.path.join(self.out_dir, "captcha_rejected"))
         from dataclasses import asdict
-        try:  # keep the raw accepted search response for audit/re-parsing
-            import gzip
-            with gzip.open(os.path.join(self.out_dir, f"search_{self.run_id}.json.gz"), "wt", encoding="utf-8") as f:
-                json.dump(res.get("raw") or {}, f, ensure_ascii=False)
-        except OSError as e:
-            log.warning("could not save raw search response: %s", e)
+        if self.cfg.scrape_mode == COMPLETE:
+            try:  # keep the raw accepted search response for audit/re-parsing
+                import gzip
+                with gzip.open(os.path.join(self.out_dir, f"search_{self.run_id}.json.gz"), "wt", encoding="utf-8") as f:
+                    json.dump(res.get("raw") or {}, f, ensure_ascii=False)
+            except OSError as e:
+                log.warning("could not save raw search response: %s", e)
+        rows = res["rows"]
+        if self.cfg.scrape_mode == FINAL_JUDGMENTS:
+            rows = [dict(row, petitioner=None, respondent=None) for row in rows]
         self.store.add_search(self.run_id, asdict(self.loc), asdict(self.spec), res["attempts"], res["total"],
-                              res["rows"])
+                              rows)
         return res
 
     def _save(self, bundles: List[Dict[str, Any]]) -> bool:
@@ -414,7 +499,7 @@ class Pipeline:
                 self.stop.set()
         total_rows = len(rows)
         seen, todo = set(), []
-        done = self.store.completed_cnrs() if self.cfg.resume else set()
+        done = self.store.completed_cnrs(scrape_mode=self.cfg.scrape_mode) if self.cfg.resume else set()
         for r in rows:
             cnr = r.get("cnr")
             if not cnr or cnr in seen or not r.get("view_params"):
@@ -455,7 +540,8 @@ class Pipeline:
         failed_cnrs = sorted(k for k, v in self.outcome.items() if v != "ok")
         reqs = sum(s.stats["requests"] for s in self.sessions)
         summary = {
-            "run_id": self.run_id, "search_rows": total_rows, "scheduled": len(todo), "ok": ok_n,
+            "run_id": self.run_id, "scrape_mode": self.cfg.scrape_mode,
+            "search_rows": total_rows, "scheduled": len(todo), "ok": ok_n,
             "incomplete_final": sum(1 for v in self.outcome.values() if v == "incomplete"),
             "failed_final": len(failed_cnrs),
             "failed_cnrs": failed_cnrs, "skipped_resume": c["skipped"],
@@ -480,6 +566,10 @@ class Pipeline:
             "s_per_case_excl_blocked": round(max(pool_wall - blocked_s, 0) / ok_n, 3) if ok_n else None,
             "suspect_main_filing_numbers": suspect, "db_counts": self.store.counts(),
         }
+        if self.cfg.scrape_mode != COMPLETE:
+            summary["mode_complete"] = ok_n
+            summary["comprehensive_complete"] = 0
+            summary["case_failures"] = {cnr: self.outcome[cnr] for cnr in failed_cnrs}
         self.store.finish_run(self.run_id, summary)
         with open(os.path.join(self.out_dir, "summary.json"), "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)

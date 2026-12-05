@@ -416,6 +416,26 @@ def parse_orders(chunk: str, heading: str) -> List[Dict[str, Any]]:
     return out
 
 
+def classify_order(order: Dict[str, Any]) -> str:
+    """Use explicit portal labels. The position or date of an order is not evidence."""
+    def label(text: str) -> str:
+        words = re.sub(r"[^a-z]+", " ", text.lower()).strip()
+        if re.fullmatch(r"(interim|interlocutory) orders?", words):
+            return "interim"
+        if re.fullmatch(r"final orders?( (?:(?:and|or) )?judge?ments?)?", words):
+            return "final_order"
+        if re.fullmatch(r"(final )?judge?ments?", words):
+            return "judgment"
+        return "uncertain"
+
+    section = label(order.get("section") or "")
+    category = next((kind for kind in (label(order.get(key) or "") for key in
+                     ("category", "description", "link_text")) if kind != "uncertain"), "uncertain")
+    if "interim" in (section, category):
+        return "uncertain" if {section, category} & {"final_order", "judgment"} else "interim"
+    return category if category != "uncertain" else section
+
+
 _DETAIL_KEYS = {"case type": "case_type_raw", "filing number": "filing_number", "filing date": "filing_date",
                 "registration number": "registration_number", "registration date": "registration_date",
                 "e-filing number": "efiling_number", "e-filing date": "efiling_date"}

@@ -1,12 +1,32 @@
 """Configuration dataclasses."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Optional
 
 BASE_URL = "https://services.ecourts.gov.in/ecourtindia_v6/"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/124.0.0.0 Safari/537.36")
+
+COMPLETE = "complete"
+CASE_HEARINGS = "case_hearings"
+FINAL_JUDGMENTS = "final_judgments"
+
+
+@dataclass(frozen=True)
+class CaptureScope:
+    label: str
+    excluded: tuple[str, ...] = ()
+
+
+SCRAPE_MODES = {
+    COMPLETE: CaptureScope("Complete Case Data"),
+    CASE_HEARINGS: CaptureScope("Case Information & Hearing Details Only",
+                                ("orders", "interim_applications", "ack", "processes", "main_matters", "extra_sections")),
+    FINAL_JUDGMENTS: CaptureScope("Final Orders & Judgments Only",
+                                  ("hearings", "parties", "acts", "interim_orders", "interim_applications",
+                                   "ack", "processes", "main_matters", "extra_sections")),
+}
 
 
 @dataclass
@@ -58,6 +78,11 @@ class Config:
     block_cooldown_max: float = 900.0
     max_block_min: float = 30.0         # abort once total blocked time exceeds this
     max_handshakes: int = 20            # per session per run; more is treated as a block
+    scrape_mode: str = COMPLETE
+
+    def __post_init__(self):
+        if not isinstance(self.scrape_mode, str) or self.scrape_mode not in SCRAPE_MODES:
+            raise ValueError("scrape_mode must be one of: " + ", ".join(SCRAPE_MODES))
 
     def to_dict(self):
         return asdict(self)
