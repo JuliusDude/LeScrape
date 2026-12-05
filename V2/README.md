@@ -66,6 +66,8 @@ PDFs only for identified final orders or judgments. Cases can complete in judgme
 lists no final document, or when the identified document has no PDF link.
 Use the same mode and output directory with `--resume`. To change modes, use a new output directory.
 Specialized exports add `capture.json`, scope and availability fields, and columns for mode-specific status.
+See the [live validation report](../docs/capture-mode-validation.md) for a known
+label conflict that can suppress available judgment PDFs in final-only mode.
 
 Output dir: `ecourts.db` (SQLite, WAL), `pdfs/<sha[:2]>/<sha>.pdf`, `summary.json` (throughput, retries, recoveries, failed CNRs),
 `json/<CNR>.json` (nested, everything incl. hearing business text, PDF text and `interim_applications[].business`), `json/index.json`,
