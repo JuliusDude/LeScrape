@@ -6,9 +6,7 @@ Milestones are listed newest first. Commit IDs identify the corresponding source
 
 <!-- Add user-facing changes here as they land. -->
 
-- Select capture scope with --scrape-mode. Specialized exports identify exclusions. Use a new output directory to switch scope.
-
-- V2 supports selective capture and preserves comprehensive snapshots. Resume with the same scope.
+- Choose complete case data, case information and hearings, or final orders and judgments in the capture dashboard or with `python -m V2 run --scrape-mode`. Specialized runs skip unrelated requests, label excluded or unavailable data, and preserve comprehensive snapshots in the shared library. Use the original mode to resume a run or choose a new output directory when changing modes.
 
 - Added spreadsheet analysis for each capture run. Filter cases, drill into pivot totals and distributions, compare decision times and pending-case ages, and explore hearings and orders. Save named views in your browser or export filtered rows and visible columns as CSV with run and capture dates.
 

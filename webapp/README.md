@@ -9,9 +9,13 @@ From the LeScrape repository, install V2's dependencies and Flask. Build the Rea
 
 Open http://127.0.0.1:8765. Select the state, district, court complex, establishment (where applicable), case type, filing year, status and limit. Select Run scraper and answer the portal challenge in the monitor. Keep the server running during capture. Each run saves its database, source responses, PDFs and exports in a separate V2/output/web_* directory. The interface uses one worker and a ceiling of one request per second.
 
+Under **Select Case Data to Scrape**, choose Complete Case Data, Case Information & Hearing Details Only, or Final Orders & Judgments Only. Complete is the default. The monitor, saved runs, and spreadsheet show the capture mode. Specialized captures include a scope report and only the applicable output tables.
+
 # Case storage
 
 The shared SQLite library is `V2/output/case_library.sqlite3`. After a capture finishes, select **Save to DB** in the capture monitor, Saved cases, or Spreadsheet to publish its complete cases there. You can return to a saved run and publish it later. A CNR identifies one current snapshot across runs. The run directory retains its own database, PDFs and exports for historical review. The shared database points to the PDFs in those directories.
+
+A specialized snapshot is complete for its selected mode. It can be published for a new CNR or update a snapshot from the same mode. A comprehensive snapshot takes precedence over a specialized one. Runs from a different specialized mode remain available in their original directories.
 
 Each case write includes the header, parties, hearings, orders, interim applications, acknowledgement and captured source responses in one transaction. A missing linked detail or a failed write leaves the previous complete snapshot available. Failed attempts are recorded in the run database’s `errors` table. Historical run databases can contain partial cases from earlier versions.
 

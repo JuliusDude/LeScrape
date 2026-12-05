@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_from_directory
-from V2.config import Config, Location, SearchSpec
+from V2.config import COMPLETE, FINAL_JUDGMENTS, SCRAPE_MODES, Config, Location, SearchSpec
 from V2.export import export_all
 from V2.pipeline import Pipeline
 
@@ -110,6 +110,19 @@ class BrowserPipeline(Pipeline):
             ack = bundle.get("ack") or {}
             if ack.get("error"):
                 issue("Warning", "Acknowledgement", ack["error"], cnr)
+            capture = bundle["meta"]["flags"].get("capture", {})
+            if capture.get("mode") == FINAL_JUDGMENTS:
+                result = capture["coverage"]["final_orders_and_judgments"]
+                if result == "unavailable":
+                    issue("Info", "Final orders and judgments", "The portal listed no final order or judgment.", cnr)
+                for order in case["orders"]:
+                    document = capture["documents"][str(order["seq"])]
+                    if document["pdf_status"] == "uncertain":
+                        issue("Info", "Final orders and judgments", "An order could not be classified with confidence.", cnr)
+                    elif document["pdf_status"] == "unavailable":
+                        issue("Info", "Final orders and judgments", "The portal listed a document without a downloadable PDF.", cnr)
+                    elif (order.get("pdf") or {}).get("needs_ocr"):
+                        issue("Info", "Order PDF", "The captured PDF needs OCR to extract text.", cnr)
             if self.outcome.get(cnr) in ("incomplete","failed") and bundle["meta"]["complete"]:
                 issue("Recovered", "Case capture", "Case saved successfully on retry.", cnr)
         return complete
@@ -167,16 +180,20 @@ def start():
                 "year": r"[0-9]{4}", "status": r"Disposed|Pending|Both"}
     if not isinstance(data, dict) or any(not re.fullmatch(pattern, str(data.get(key, ""))) for key, pattern in patterns.items()):
         return jsonify(error="Check the court codes, year, status, and case limit."), 400
+    mode = data.get("scrape_mode", COMPLETE)
+    if not isinstance(mode, str) or mode not in SCRAPE_MODES:
+        return jsonify(error="Invalid scrape_mode. Choose " + ", ".join(SCRAPE_MODES) + "."), 400
     with lock:
         if job["state"] in active:
             return jsonify(error="A run is already in progress."), 409
         directory = OUTPUT / ("web_" + time.strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(3))
-        config = Config(max_block_min=0)
+        config = Config(max_block_min=0, scrape_mode=mode)
         location = Location(*(str(data[k]) for k in ("state", "district", "complex", "establishment")))
         location.differ_mast_est = "N" if data.get("flag") == "N" else "Y"
         search = SearchSpec(data["type"], str(data["year"]), data["status"])
         job.clear()
-        job.update(state="Starting", started=time.time(), directory=str(directory), limit=config.limit)
+        job.update(state="Starting", started=time.time(), directory=str(directory), limit=config.limit,
+                   scrape_mode=mode)
         threading.Thread(target=run, args=(config, location, search, directory), daemon=True).start()
     return jsonify(started=True), 202
 
@@ -212,13 +229,16 @@ def status():
                     conn.close()
             except sqlite3.OperationalError:
                 result["progressError"] = "Saved-case counts are temporarily unavailable. Retrying."
+    if result.get("scrape_mode", COMPLETE) != COMPLETE:
+        result["mode_complete"] = result["complete"]
+        result["complete"] = 0
     return jsonify(result)
 
 
 @app.get("/download/<name>")
 def download(name):
     with lock:
-        if name not in {"cases.csv", "cases.xlsx", "hearings.csv", "orders.csv"} or job["state"] not in {"Complete", "Partial"}:
+        if name not in {"cases.csv", "cases.xlsx", "hearings.csv", "orders.csv", "capture.json"} or job["state"] not in {"Complete", "Partial"}:
             abort(404)
         directory = job["directory"]
     return send_from_directory(directory, name, as_attachment=True)

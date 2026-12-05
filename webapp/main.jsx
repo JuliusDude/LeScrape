@@ -4,8 +4,9 @@ import "./style.css";
 import Results from "./Results";
 import SaveRun from "./SaveRun";
 import CourtSelect from "./CourtSelect";
+import {captureModes} from "./captureModes";
 
-const defaults={state:"",district:"",complex:"",establishment:"",type:"",complexValue:"",flag:"Y",year:"2023",status:"Disposed",limit:"100"};
+const defaults={state:"",district:"",complex:"",establishment:"",type:"",complexValue:"",flag:"Y",year:"2023",status:"Disposed",limit:"100",scrape_mode:"complete"};
 const clock=s=>[Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":");
 
 function describeIssue(event){
@@ -54,18 +55,30 @@ function App(){
     return <CourtSelect {...{level,label,query,enabled}} value={level==="complex"?form.complexValue:form[level]} onChange={choose}/>;
   }
   const elapsed=job.started?Math.max(0,Math.floor((job.ended||Date.now()/1000)-job.started)):0;
+  const scope=job.scrape_mode||form.scrape_mode;
+  const completeLabel=scope==="complete"?"Complete cases":"Cases complete for mode";
+  const completeCount=job.mode_complete??job.complete;
+  const downloads=["cases.csv","cases.xlsx",...(scope!=="final_judgments"?["hearings.csv"]:[]),
+    ...(scope!=="case_hearings"?["orders.csv"]:[]),...(scope!=="complete"?["capture.json"]:[])];
   function configure(){
     location.hash="capture";
     requestAnimationFrame(()=>requestAnimationFrame(()=>document.getElementById("configuration")?.scrollIntoView()));
   }
   return <><header className="siteHead"><div className="headInner"><a href="#capture" className="brand">LeScrape<i aria-hidden="true"/></a><nav className="appNav"><a href="#capture" aria-current={view==="capture"?"page":undefined}>Capture</a><a href="#results" aria-current={view==="results"?"page":undefined}>Saved cases</a><a href="#sheet" aria-current={view==="sheet"?"page":undefined}>Spreadsheet</a></nav><button className="headerCta" onClick={configure}>Configure run ↗</button></div></header>{view!=="capture"?<Results sheet={view==="sheet"} job={job}/>:<main className="capturePage">
 
-  <div className="layout"><form id="configuration" className="card" onSubmit={e=>{e.preventDefault();post("/api/run",form);}}><small>Capture settings</small><h2>Run configuration</h2><fieldset disabled={!idle||sending||offline}><legend>Court jurisdiction</legend><div className="grid">{court("state","State")}{court("district","District")}{court("complex","Court complex")}{court("establishment","Establishment")}</div></fieldset><fieldset disabled={!idle||sending||offline}><legend>Case selection</legend><div className="grid">{court("type","Case type")}{field("year","Filing year")}{field("status","Case status",["Disposed","Pending","Both"])}</div></fieldset><button disabled={!idle||sending||offline||!form.type}>Find matching cases</button></form>
-  <section className="monitor"><div className="monitorHead"><small>LIVE MONITOR</small><strong role="status">{offline?"Disconnected":job.state}</strong></div><h2>Run progress</h2><div className="count">{job.saved||0}<span> / {job.summary?.scheduled??job.limit??job.available??"—"}</span></div><p>Cases saved</p><progress value={job.saved||0} max={job.summary?.scheduled||job.limit||Number(form.limit)||1}/><dl><div><dt>Elapsed time</dt><dd>{clock(elapsed)}</dd></div><div><dt>Complete cases</dt><dd>{job.complete||0}</dd></div><div><dt>Request ceiling</dt><dd>1 / sec</dd></div></dl>
+  <div className="layout"><form id="configuration" className="card" onSubmit={e=>{e.preventDefault();post("/api/run",form);}}><small>Capture settings</small><h2>Run configuration</h2><fieldset disabled={!idle||sending||offline}><legend>Court jurisdiction</legend><div className="grid">{court("state","State")}{court("district","District")}{court("complex","Court complex")}{court("establishment","Establishment")}</div></fieldset><fieldset disabled={!idle||sending||offline}><legend>Case selection</legend><div className="grid">{court("type","Case type")}{field("year","Filing year")}{field("status","Case status",["Disposed","Pending","Both"])}</div></fieldset>
+  <fieldset className="captureModes" disabled={!idle||sending||offline}><legend>Select Case Data to Scrape</legend>
+    {Object.entries(captureModes).map(([id,mode])=><label key={id}>
+      <input type="radio" name="scrape_mode" value={id} checked={form.scrape_mode===id}
+        onChange={()=>setForm(previous=>({...previous,scrape_mode:id}))}/>
+      <span><strong>{mode.label}</strong><span>{mode.description}</span></span>
+    </label>)}
+  </fieldset><button disabled={!idle||sending||offline||!form.type}>Find matching cases</button></form>
+  <section className="monitor"><div className="monitorHead"><small>LIVE MONITOR</small><strong role="status">{offline?"Disconnected":job.state}</strong></div><h2>Run progress</h2><div className="count">{job.saved||0}<span> / {job.summary?.scheduled??job.limit??job.available??"—"}</span></div><p>Cases saved</p><progress value={job.saved||0} max={job.summary?.scheduled||job.limit||Number(form.limit)||1}/><dl><div><dt>Capture mode</dt><dd>{captureModes[scope].label}</dd></div><div><dt>Elapsed time</dt><dd>{clock(elapsed)}</dd></div><div><dt>{completeLabel}</dt><dd>{completeCount||0}</dd></div><div><dt>Request ceiling</dt><dd>1 / sec</dd></div></dl>
   {offline&&<p role="alert">Connection to the dashboard was lost. Showing the last known status and retrying automatically.</p>}
   {job.progressError&&<p role="alert">{job.progressError}</p>}
   {job.events?.length>0&&<section className="issues" aria-label="Scraping issues"><h3>Run issues and recoveries</h3>
-    {job.state==="Complete"&&<p><strong>Capture finished. All {job.complete} saved cases are complete.</strong></p>}
+    {job.state==="Complete"&&<p><strong>Capture finished. {completeCount} cases complete for the selected mode.</strong></p>}
     <p role="status">{job.eventCount} events · Latest {job.events.length} shown</p><ol>{job.events.slice().reverse().map(event=><li key={event.id}>
     <strong>{event.level} · {event.stage}</strong> <time>{new Date(event.at*1000).toLocaleTimeString()}</time>
     {event.cnr&&<div>CNR {event.cnr}</div>}<div>{describeIssue(event)}</div>{describeIssue(event)!==event.message&&<details><summary>Technical details</summary>{event.message}</details>}</li>)}</ol></section>}
@@ -75,10 +88,10 @@ function App(){
     <button disabled={sending||offline}>Run scraper</button>
   </form>}
   {job.state==="Awaiting CAPTCHA"&&<form className="captcha" onSubmit={e=>{e.preventDefault();post("/api/captcha",{challenge:job.challenge,text:answer});}}><label>Enter the portal CAPTCHA<img alt="Portal CAPTCHA" src={"data:image/png;base64,"+job.image}/><input required pattern="[A-Za-z0-9]{6}" maxLength="6" value={answer} onChange={e=>setAnswer(e.target.value)}/></label><button disabled={sending}>Submit answer</button></form>}
-  {["Partial","Complete"].includes(job.state)&&job.complete>0&&<SaveRun key={job.directory} run={job.directory.split(/[\\/]/).pop()}/>}
-  {["Partial","Complete"].includes(job.state)&&<div className="downloads">{["cases.csv","cases.xlsx","hearings.csv","orders.csv"].map(name=><a href={"/download/"+name} key={name}>{name}</a>)}</div>}{job.directory&&<a className="sheetLink" href="#sheet">View run spreadsheet</a>}{job.directory&&<p className="path">{job.directory}</p>}</section></div>{(error||job.error)&&<p role="alert">{error||job.error}</p>}
+  {["Partial","Complete"].includes(job.state)&&completeCount>0&&<SaveRun key={job.directory} run={job.directory.split(/[\\/]/).pop()}/>}
+  {["Partial","Complete"].includes(job.state)&&<div className="downloads">{downloads.map(name=><a href={"/download/"+name} key={name}>{name}</a>)}</div>}{job.directory&&<a className="sheetLink" href="#sheet">View run spreadsheet</a>}{job.directory&&<p className="path">{job.directory}</p>}</section></div>{(error||job.error)&&<p role="alert">{error||job.error}</p>}
   <section className="metrics" aria-label="Current run statistics">{[
-    ["Cases available",job.available??"—"],["Cases captured",job.saved??"—"],["Complete cases",job.complete??"—"],
+    ["Cases available",job.available??"—"],["Cases captured",job.saved??"—"],[completeLabel,completeCount??"—"],
     ["Elapsed time",clock(elapsed)],["Request ceiling","1 / sec"]
   ].map(([label,value])=><div key={label}><small>{label}</small><strong>{value}</strong></div>)}</section>
   </main>}</>;

@@ -1,4 +1,5 @@
 import React,{useState} from "react";
+import {captureStatus} from "./captureModes";
 const sheetColumns=[
   ["case_number","Case number"],["cnr","CNR"],["case_status","Status"],
   ["petitioners","Petitioners"],["respondents","Respondents"],["case_type","Case type"],
@@ -10,7 +11,7 @@ const sheetColumns=[
 
 const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:"base"});
 function cell(row,key){
-  return key==="complete" ? (row.complete?"Complete":"Partial") : row[key]??"";
+  return key==="complete" ? captureStatus(row) : row[key]??"";
 }
 
 const dims={court_name:"Court",case_type:"Case type",case_status:"Status",case_stage:"Stage",year:"Filing year"};
@@ -39,7 +40,7 @@ function selectedBy(row,drill){
 function Pick({label,value,options,onChange}){
   return <label>{label}<select aria-label={label} value={value} onChange={e=>onChange(e.target.value)}>{options.map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label>;
 }
-function Pivot({rows,onDrill}){
+function Pivot({rows,onDrill,dimensions,measures}){
   const [x,setX]=useState("court_name"),[y,setY]=useState("case_status"),[metric,setMetric]=useState("cases");
   const groups=new Map(),columns=new Set();
   for(const row of rows){
@@ -50,9 +51,9 @@ function Pivot({rows,onDrill}){
     columns.add(b);
   }
   const headers=[...columns].sort(collator.compare);
-  return <><div className="analysisGrid"><Pick label="Rows" value={x} options={Object.entries(dims)} onChange={v=>{setX(v);if(v===y)setY(x);}}/>
-    <Pick label="Columns" value={y} options={Object.entries(dims).filter(([k])=>k!==x)} onChange={setY}/>
-    <Pick label="Measure" value={metric} options={Object.entries(metrics)} onChange={setMetric}/></div>
+  return <><div className="analysisGrid"><Pick label="Rows" value={x} options={dimensions} onChange={v=>{setX(v);if(v===y)setY(x);}}/>
+    <Pick label="Columns" value={y} options={dimensions.filter(([k])=>k!==x)} onChange={setY}/>
+    <Pick label="Measure" value={metric} options={measures} onChange={setMetric}/></div>
     <div className="pivotScroll"><table><caption>{metrics[metric]} by {dims[x].toLowerCase()} and {dims[y].toLowerCase()}</caption><thead><tr><th>{dims[x]}</th>{headers.map(b=><th key={b}>{b}</th>)}</tr></thead><tbody>
       {[...groups.keys()].sort(collator.compare).map(a=><tr key={a}><th>{a}</th>{headers.map(b=><td key={b}>{groups.get(a).has(b)?<button onClick={()=>onDrill({kind:"pivot",x,y,a,b,label:a+" · "+b})}>{groups.get(a).get(b)}</button>:"—"}</td>)}</tr>)}</tbody></table></div></>;
 }
@@ -80,14 +81,22 @@ function download(run,rows,cols){
   const blob=new Blob(["\ufeff",lines.map(line=>line.map(csv).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"});
   const link=document.createElement("a");link.href=URL.createObjectURL(blob);link.download=run+"-filtered.csv";link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
 }
-export default function AnalysisSheet({rows,run,exported,query,setQuery}){
+export default function AnalysisSheet({rows,run,mode,exported,query,setQuery}){
   const [open,setOpen]=useState(false),[tab,setTab]=useState("pivot");
   const [filters,setFilters]=useState(emptyFilters),[sort,setSort]=useState({key:"cnr",direction:1});
   const [hidden,setHidden]=useState([]),[drill,setDrill]=useState(null);
   const [name,setName]=useState(""),[message,setMessage]=useState("");
   const storage="lescrape.sheet.views.v1."+run;
   const [saved,setSaved]=useState(()=>{try{const data=JSON.parse(localStorage.getItem(storage));return Array.isArray(data)?data:[];}catch{return [];}});
-  const cols=sheetColumns.filter(([key])=>!hidden.includes(key));
+  const judgments=mode==="final_judgments";
+  const availableColumns=sheetColumns.filter(([key])=>mode!=="case_hearings"||key!=="orders");
+  const displayedColumns=judgments?availableColumns.filter(([key])=>
+    ["case_number","cnr","case_status","case_type","court_name","decision_date_iso","orders","complete","capture_date"].includes(key))
+    .concat([["document_status","Final orders and judgments"]]):availableColumns;
+  const cols=displayedColumns.filter(([key])=>!hidden.includes(key));
+  const dimensions=Object.entries(dims).filter(([key])=>!judgments||!["case_stage","year"].includes(key));
+  const measures=Object.entries(metrics).filter(([key])=>(mode!=="case_hearings"||key!=="orders")&&(!judgments||key!=="hearings"));
+  const availableCharts=Object.entries(charts).filter(([key])=>judgments?key==="orders":mode!=="case_hearings"||key!=="orders");
   const term=query.trim().toLowerCase();
   const base=rows.filter(row=>["court_name","case_type","case_status"].every(key=>!filters[key]||group(row,key)===filters[key])
     && (!filters.from||row.filing_date_iso>=filters.from) && (!filters.to||(row.filing_date_iso&&row.filing_date_iso<=filters.to))
@@ -110,13 +119,13 @@ export default function AnalysisSheet({rows,run,exported,query,setQuery}){
     <div className={open?"analysisLayout":""}>{open&&<aside className="analysisPanel" aria-label="Spreadsheet analysis">
       <h2>Analyze cases</h2><details open><summary>Filters</summary>
       {["court_name","case_type","case_status"].map(key=><Pick key={key} label={dims[key]} value={filters[key]} options={[["","All"],...[...new Set(rows.map(r=>group(r,key)))].sort(collator.compare).map(v=>[v,v])]} onChange={v=>update(key,v)}/>)}
-      <div className="analysisGrid">{["from","to"].map(key=><label key={key}>Filed {key}<input type="date" min={key==="to"?filters.from:undefined} max={key==="from"?filters.to:undefined} value={filters[key]} onChange={e=>update(key,e.target.value)}/></label>)}</div>
+      {!judgments&&<div className="analysisGrid">{["from","to"].map(key=><label key={key}>Filed {key}<input type="date" min={key==="to"?filters.from:undefined} max={key==="from"?filters.to:undefined} value={filters[key]} onChange={e=>update(key,e.target.value)}/></label>)}</div>}
       <button onClick={()=>{setFilters(emptyFilters);setQuery("");setDrill(null);}}>Clear filters</button></details>
-      <Pick label="Analysis" value={tab} options={[["pivot","Pivot table"],...Object.entries(charts)]} onChange={v=>{setTab(v);setDrill(null);}}/>
+      <Pick label="Analysis" value={tab} options={[["pivot","Pivot table"],...availableCharts]} onChange={v=>{setTab(v);setDrill(null);}}/>
       <p>{base.length} of {rows.length} captured cases in analysis</p>
-      {tab==="pivot"?<Pivot rows={base} onDrill={setDrill}/>:<Distribution rows={base} metric={tab} onDrill={setDrill}/>}
+      {tab==="pivot"?<Pivot rows={base} onDrill={setDrill} dimensions={dimensions} measures={measures}/>:<Distribution rows={base} metric={tab} onDrill={setDrill}/>}
       <details><summary>Columns and saved views</summary>
-      {sheetColumns.map(([key,label])=><label className="colCheck" key={key}><input type="checkbox" checked={!hidden.includes(key)} disabled={key==="cnr"} onChange={()=>setHidden(hidden.includes(key)?hidden.filter(k=>k!==key):[...hidden,key])}/>{label}</label>)}
+      {displayedColumns.map(([key,label])=><label className="colCheck" key={key}><input type="checkbox" checked={!hidden.includes(key)} disabled={key==="cnr"} onChange={()=>setHidden(hidden.includes(key)?hidden.filter(k=>k!==key):[...hidden,key])}/>{label}</label>)}
       <label>View name<input value={name} onChange={e=>setName(e.target.value)}/></label><button onClick={save} disabled={!name.trim()}>Save view</button>
       <Pick label="Restore view" value="" options={[["","Choose saved view"],...saved.map(v=>[v.name,v.name])]} onChange={restore}/>
       {message&&<p role="status">{message}</p>}</details>

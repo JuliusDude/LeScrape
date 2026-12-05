@@ -6,6 +6,7 @@ from contextlib import closing
 from pathlib import Path
 
 from flask import Blueprint, abort, jsonify, send_from_directory, url_for
+from V2.config import COMPLETE
 from V2.view import render
 from V2.store import Store
 
@@ -28,7 +29,17 @@ def folder(run):
 
 @library.get("/api/results")
 def list_runs():
-    return jsonify([{"id": key, "name": key.replace("~", " / ")} for key in runs()])
+    entries = []
+    for key, directory in runs().items():
+        metadata = directory.parent / "capture.json"
+        mode = COMPLETE
+        if metadata.is_file():
+            try:
+                mode = json.loads(metadata.read_text(encoding="utf-8")).get("scrape_mode", COMPLETE)
+            except (OSError, ValueError):
+                pass
+        entries.append({"id": key, "name": key.replace("~", " / "), "scrape_mode": mode})
+    return jsonify(entries)
 
 
 @library.get("/api/results/<run>")
@@ -81,10 +92,23 @@ def case_sheet(run):
                    c.registration_number, c.registration_date_iso, c.next_hearing_date_iso,
                    date(c.scraped_at) AS capture_date, c.decision_date_iso, c.case_stage, c.nature_of_disposal,
                    (SELECT count(*) FROM hearings h WHERE h.cnr=c.cnr) AS hearings,
-                   (SELECT count(*) FROM orders o WHERE o.cnr=c.cnr) AS orders, c.complete
+                   (SELECT count(*) FROM orders o WHERE o.cnr=c.cnr) AS orders, c.complete, c.flags_json
             FROM cases c LEFT JOIN names n ON n.cnr=c.cnr ORDER BY c.cnr
         """)
-        return jsonify([dict(row) for row in rows])
+        cases = []
+        for row in rows:
+            item = dict(row)
+            capture = (json.loads(item.pop("flags_json") or "{}") or {}).get("capture")
+            if capture:
+                coverage = capture["coverage"]
+                item.update(scrape_mode=capture["mode"], mode_complete=bool(item["complete"]), complete=0,
+                            coverage=coverage)
+                for section in ("hearings", "orders"):
+                    if coverage.get(section) == "excluded":
+                        item[section] = None
+                item["document_status"] = coverage.get("final_orders_and_judgments")
+            cases.append(item)
+        return jsonify(cases)
 
 
 @library.get("/results/<run>/case/<cnr>")
