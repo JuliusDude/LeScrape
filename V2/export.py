@@ -6,7 +6,7 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-from .config import COMPLETE, SCRAPE_MODES
+from .config import COMPLETE, capture_scope
 from .store import Store
 
 CASE_CSV = ["cnr", "kind", "parent_cnr", "case_number", "case_type", "court_name", "filing_number", "filing_date_iso",
@@ -70,7 +70,7 @@ def export_all(store: Store, out_dir: str, kind: Optional[str] = None) -> Dict[s
     os.makedirs(os.path.join(out_dir, "json"), exist_ok=True)
     metadata = store.run_metadata()
     mode = metadata.get("scrape_mode", COMPLETE)
-    excluded = SCRAPE_MODES[mode].excluded
+    excluded = capture_scope(mode).excluded
     if excluded:
         metadata = dict(metadata, excluded=list(excluded))
         with open(os.path.join(out_dir, "capture.json"), "w", encoding="utf-8") as f:

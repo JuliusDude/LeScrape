@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_from_directory
-from V2.config import COMPLETE, FINAL_JUDGMENTS, SCRAPE_MODES, Config, Location, SearchSpec
+from V2.config import COMPLETE, FINAL_JUDGMENTS, SCRAPE_MODES, Config, Location, SearchSpec, selection_mode
 from V2.export import export_all
 from V2.pipeline import Pipeline
 
@@ -183,6 +183,11 @@ def start():
     mode = data.get("scrape_mode", COMPLETE)
     if not isinstance(mode, str) or mode not in SCRAPE_MODES:
         return jsonify(error="Invalid scrape_mode. Choose " + ", ".join(SCRAPE_MODES) + "."), 400
+    if "capture_sections" in data:
+        try:
+            mode = selection_mode(data["capture_sections"])
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
     with lock:
         if job["state"] in active:
             return jsonify(error="A run is already in progress."), 409

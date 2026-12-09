@@ -6,7 +6,7 @@ Milestones are listed newest first. Commit IDs identify the corresponding source
 
 <!-- Add user-facing changes here as they land. -->
 
-- Choose complete case data, case information and hearings, or final orders and judgments in the capture dashboard or with `python -m V2 run --scrape-mode`. Specialized runs skip unrelated requests, label excluded or unavailable data, and preserve comprehensive snapshots in the shared library. Use the original mode to resume a run or choose a new output directory when changing modes.
+- Select all case data or combine individual capture checkboxes in the dashboard. The scraper skips follow-up requests for unchecked sections and records the selection in saved runs and exports. Existing CLI capture modes remain available via `python -m V2 run --scrape-mode`.
 
 - Added spreadsheet analysis for each capture run. Filter cases, drill into pivot totals and distributions, compare decision times and pending-case ages, and explore hearings and orders. Save named views in your browser or export filtered rows and visible columns as CSV with run and capture dates.
 

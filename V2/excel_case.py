@@ -14,7 +14,7 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
-from .config import COMPLETE, SCRAPE_MODES
+from .config import COMPLETE, capture_scope
 
 HEAD_FILL = "1F3B57"
 HEAD_FONT = "FFFFFF"
@@ -84,7 +84,7 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
     wb = Workbook()
     wb.remove(wb.active)
     c = case
-    scope = SCRAPE_MODES[c.get("scrape_mode", COMPLETE)]
+    scope = capture_scope(c.get("scrape_mode", COMPLETE))
     excluded = set(scope.excluded)
     completion = ("Complete for selected mode" if c.get("mode_complete") else
                   "Yes" if c.get("complete") == 1 else "NO — see Provenance")
@@ -257,13 +257,20 @@ def build_workbook(case: Dict[str, Any], run_dir: str = ""):
     if excluded:
         for section, sheets in (("parties", ("Parties",)), ("hearings", ("Hearings",)),
                                 ("orders", ("Orders", "Order Text")), ("interim_applications", ("IA",)),
-                                ("acts", ("Acts & Processes",)), ("ack", ("Acknowledgement",))):
+                                ("ack", ("Acknowledgement",))):
             if section in excluded:
                 for name in sheets:
                     del wb[name]
-        if "acts" not in excluded and "processes" in excluded:
+        if "acts" in excluded and "processes" in excluded:
+            del wb["Acts & Processes"]
+        elif "processes" in excluded:
             wb["Acts & Processes"].delete_rows(start, 2)
             wb["Acts & Processes"].title = "Acts"
+        elif "acts" in excluded:
+            ws = wb["Acts & Processes"]
+            ws.delete_rows(1, start - 1)
+            ws.title = "Processes"
+            ws.freeze_panes = "A3"
         kv_sheet("Capture", "Capture scope", [("Mode", scope.label)] +
                  [(label.replace("_", " ").capitalize(), value) for label, value in c.get("coverage", {}).items()])
     for ws in wb.worksheets:

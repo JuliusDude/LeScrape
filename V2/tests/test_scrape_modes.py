@@ -11,7 +11,7 @@ import pymupdf
 
 from V2.__main__ import build_parser, main
 from V2.captcha import CallableSolver
-from V2.config import CASE_HEARINGS, COMPLETE, FINAL_JUDGMENTS, Config, Location, SearchSpec
+from V2.config import CAPTURE_SECTIONS, CASE_HEARINGS, COMPLETE, FINAL_JUDGMENTS, Config, Location, SearchSpec, selection_mode
 from V2.excel_case import build_workbook
 from V2.export import export_all
 from V2.http import EcourtsSession
@@ -148,6 +148,41 @@ class TestCaptureModes(unittest.TestCase):
         self.assertEqual(case["coverage"]["final_orders_and_judgments"], "unavailable")
         self.assertEqual(case["orders"], [])
 
+    def test_combined_checkboxes_fetch_only_selected_details(self):
+        conflicting = FINAL.replace("<a onclick=", '<a aria-label="Interim Orders | Final document" onclick=')
+        self.portal._live[CNR] = DETAILS + INTERIM + conflicting + JUDGMENT + UNKNOWN
+        mode = selection_mode(["final_orders_and_judgments", "hearings"])
+        pipe = self.pipeline(mode, name="custom-selection")
+        self.assertEqual(pipe.run()["ok"], 1)
+        self.assertEqual(self.portal.count("home/viewBusiness"), 1)
+        self.assertEqual(self.portal.count("home/display_pdf"), 2)
+        self.assertEqual(self.portal.count("home/viewIABusiness"), 0)
+        self.assertEqual(self.portal.count("home/case_acknowlegement"), 0)
+        case = pipe.store.get_case(CNR)
+        self.assertEqual(case["hearings"][0]["business_text"], "Synthetic proceedings")
+        self.assertEqual(case["petitioners"], [])
+        self.assertEqual(case["coverage"]["other_orders"], "excluded")
+        self.assertEqual(case["coverage"]["interim_applications"], "excluded")
+        self.assertEqual([(order["number"], order["classification"], order["pdf_status"])
+                          for order in case["orders"]],
+                         [("2", "uncertain", "captured"), ("3", "final_order", "unavailable"),
+                          ("4", "judgment", "captured")])
+        output = self.root / "custom-export"
+        export_all(pipe.store, str(output))
+        self.assertTrue((output / "orders.csv").is_file())
+        self.assertTrue((output / "hearings.csv").is_file())
+        self.assertFalse((output / "parties.csv").exists())
+        self.assertEqual(json.loads((output / "capture.json").read_text())["scrape_mode"], mode)
+        self.assertIn("Capture scope", render(case))
+        self.assertIn("Capture", build_workbook(case).sheetnames)
+
+    def test_other_orders_exclude_final_documents(self):
+        pipe = self.pipeline(selection_mode(["other_orders"]), name="other-orders")
+        self.assertEqual(pipe.run()["ok"], 1)
+        self.assertEqual(self.portal.count("home/viewBusiness"), 0)
+        self.assertEqual(self.portal.count("home/display_pdf"), 2)
+        self.assertEqual([order["number"] for order in pipe.store.get_case(CNR)["orders"]], ["1", "5"])
+
     def test_conflicting_explicit_labels_are_uncertain(self):
         self.assertEqual(classify_order({"section": "Interim Orders", "category": "Judgment"}), "uncertain")
         self.assertEqual(classify_order({"section": "Orders", "description": "Judgement"}), "judgment")
@@ -233,9 +268,14 @@ class TestCaptureModes(unittest.TestCase):
                 rejected = client.post("/api/run", json=dict(args, scrape_mode=invalid), headers=headers)
                 self.assertIn("scrape_mode", rejected.get_json()["error"])
                 self.assertEqual(rejected.status_code, 400)
+            for invalid in ([], None, "hearings", ["missing"], ["hearings", "hearings"], [{}]):
+                rejected = client.post("/api/run", json=dict(args, capture_sections=invalid), headers=headers)
+                self.assertEqual(rejected.status_code, 400)
             thread.assert_not_called()
             for fields, expected in (({}, COMPLETE), ({"scrape_mode": CASE_HEARINGS}, CASE_HEARINGS),
-                                     ({"scrape_mode": FINAL_JUDGMENTS}, FINAL_JUDGMENTS)):
+                                     ({"scrape_mode": FINAL_JUDGMENTS}, FINAL_JUDGMENTS),
+                                     ({"capture_sections": list(CAPTURE_SECTIONS)}, COMPLETE),
+                                     ({"capture_sections": ["ack", "hearings"]}, "custom:hearings,ack")):
                 server.job["state"] = "Ready"
                 accepted = client.post("/api/run", json=dict(args, **fields), headers=headers)
                 self.assertEqual(accepted.status_code, 202)

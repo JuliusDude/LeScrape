@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import parsers, pdf as pdfmod
 from .captcha import CaptchaSolver
-from .config import CASE_HEARINGS, COMPLETE, FINAL_JUDGMENTS, SCRAPE_MODES, Config, Location, SearchSpec
+from .config import CASE_HEARINGS, CAPTURE_SECTIONS, COMPLETE, CUSTOM_PREFIX, FINAL_JUDGMENTS, Config, Location, SearchSpec, capture_scope
 from .http import (BadContent, EcourtsError, EcourtsSession, HandshakeError, HttpFailure, RequestsTransport,
                    SessionInvalid)
 from .ratelimit import AutoTune, BlockedAbort, BlockGuard, ConcurrencyGate, Governor, Metrics, RateLimiter
@@ -109,7 +109,7 @@ class CaseScraper:
             j = self._call("home/display_pdf", body, raw, cnr, "order")
             resp = self.s.get(j["order"], validator=lambda r: pdfmod.is_pdf(r.content))
             info = pdfmod.save_pdf(resp.content, self.pdf_dir)
-            if self.cfg.scrape_mode == FINAL_JUDGMENTS and info["error"]:
+            if (self.cfg.scrape_mode == FINAL_JUDGMENTS or self.cfg.scrape_mode.startswith(CUSTOM_PREFIX)) and info["error"]:
                 raise BadContent("The downloaded order could not be read as a PDF")
             return j["order"], info
 
@@ -182,16 +182,47 @@ class CaseScraper:
         mode = self.cfg.scrape_mode
         if mode == COMPLETE:
             return {}
-        excluded = list(SCRAPE_MODES[mode].excluded)
+        excluded = capture_scope(mode).excluded
         coverage = {section: "excluded" for section in excluded}
         capture = {"mode": mode, "coverage": coverage}
         for section in ("orders", "hearings", "processes", "main_matters", "interim_applications", "extra_sections"):
             if section in excluded:
                 case[section] = []
-        case["ack_url"] = ""
+        if "ack" in excluded:
+            case["ack_url"] = ""
         if mode == CASE_HEARINGS:
             case["details_extra"] = {}
             case["status_extra"] = {}
+            return {"capture": capture}
+
+        if mode.startswith(CUSTOM_PREFIX):
+            if "parties" in excluded:
+                case["petitioners"] = case["respondents"] = []
+            if "acts" in excluded:
+                case["acts"] = []
+            if "extra_sections" in excluded:
+                case["details_extra"] = {}
+                case["status_extra"] = {}
+            if "hearings" in excluded:
+                case["warnings"] = [warning for warning in case["warnings"] if warning != "no hearings table found"]
+            selected = []
+            documents = {}
+            for order in case["orders"]:
+                classification = parsers.classify_order(order)
+                section = parsers.classify_order({"section": order["section"]})
+                # Keep conflicting labels visible, but include links filed under final orders.
+                group = ("final_orders_and_judgments"
+                         if {classification, section} & {"final_order", "judgment"} else "other_orders")
+                if group in excluded:
+                    continue
+                status = "unavailable" if self.cfg.fetch_pdfs else "excluded"
+                if not self.cfg.fetch_pdfs:
+                    order["pdf_args"] = None
+                documents[str(order["seq"])] = {"classification": classification, "pdf_status": status,
+                                                "group": group}
+                selected.append(order)
+            case["orders"] = selected
+            capture["documents"] = documents
             return {"capture": capture}
 
         case["case_number"] = case["case_number"] or row.get("case_number")
@@ -220,7 +251,7 @@ class CaseScraper:
         capture["documents"] = documents
         return {"capture": capture}
 
-    def _capture_coverage(self, case, flags, missing):
+    def _capture_coverage(self, case, flags, ack):
         if not flags:
             return
         capture = flags["capture"]
@@ -228,23 +259,43 @@ class CaseScraper:
         coverage["case_information"] = "captured" if all(
             case.get(key) for key in ("case_number", "case_type", "case_status", "court_name")
         ) else "unavailable"
-        if capture["mode"] == CASE_HEARINGS:
+        custom = capture["mode"].startswith(CUSTOM_PREFIX)
+        if custom:
+            documents = capture["documents"]
+            values = dict(case, parties=case["petitioners"] + case["respondents"], ack=ack,
+                          extra_sections=case["extra_sections"] or case["details_extra"] or case["status_extra"])
+            for group in ("other_orders", "final_orders_and_judgments"):
+                values[group] = any(document["group"] == group for document in documents.values())
+            for section in CAPTURE_SECTIONS:
+                if section not in coverage:
+                    coverage[section] = "captured" if values[section] else "unavailable"
+            for section, incomplete in (
+                ("interim_applications", any(item.get("error") or
+                 (item.get("args") and not item.get("fetched")) for item in case["interim_applications"])),
+                ("ack", bool(ack and ack.get("error"))),
+            ):
+                if incomplete:
+                    coverage[section] = "failed"
+
+        if capture["mode"] == CASE_HEARINGS or (custom and coverage["hearings"] != "excluded"):
             for section, values in (("parties", case["petitioners"] + case["respondents"]),
                                     ("acts", case["acts"]), ("hearings", case["hearings"])):
-                coverage[section] = "captured" if values else "unavailable"
+                if section not in coverage:
+                    coverage[section] = "captured" if values else "unavailable"
             coverage["hearing_proceedings"] = (
-                "failed" if missing else "captured" if any(
+                "failed" if any(h.get("error") for h in case["hearings"]) else "captured" if any(
                     (h.get("business") or {}).get("business_text") for h in case["hearings"]
                 ) else "unavailable")
             capture["hearing_proceedings"] = {
                 str(h["seq"]): ("failed" if h.get("error") else "captured" if
                                (h.get("business") or {}).get("business_text") else "unavailable")
                 for h in case["hearings"]}
-        else:
+        if "documents" in capture:
             documents = capture["documents"]
             labels = {d["classification"] for d in documents.values()}
-            coverage["final_orders_and_judgments"] = (
-                "captured" if labels & {"final_order", "judgment"} else "uncertain" if labels else "unavailable")
+            if not custom:
+                coverage["final_orders_and_judgments"] = (
+                    "captured" if labels & {"final_order", "judgment"} else "uncertain" if labels else "unavailable")
             for order in case["orders"]:
                 document = documents[str(order["seq"])]
                 if order.get("fetched"):
@@ -267,11 +318,11 @@ class CaseScraper:
             raise EcourtsError(f"CNR on page ({cnr}) differs from search row ({cnr0})")
         flags = self._select_case_data(case, row)
         ack, missing = self._fetch_details(case, raw)
-        self._capture_coverage(case, flags, missing)
+        self._capture_coverage(case, flags, ack)
         meta = {"kind": "searched", "elapsed_s": round(time.monotonic() - t0, 3),
                 "requests": self.s.stats["requests"] - req0, "missing": missing, "complete": not missing,
                 "search_case_number": row.get("case_number"), "flags": flags,
-                "search_parties": row.get("parties") if self.cfg.scrape_mode != FINAL_JUDGMENTS else None}
+                "search_parties": row.get("parties") if "parties" not in capture_scope(self.cfg.scrape_mode).excluded else None}
         bundles = [{"case": case, "ack": ack, "raw": raw, "meta": meta}]
 
         if self.cfg.follow_main_matters and self.cfg.scrape_mode == COMPLETE:
@@ -381,7 +432,7 @@ class Pipeline:
             except OSError as e:
                 log.warning("could not save raw search response: %s", e)
         rows = res["rows"]
-        if self.cfg.scrape_mode == FINAL_JUDGMENTS:
+        if "parties" in capture_scope(self.cfg.scrape_mode).excluded:
             rows = [dict(row, petitioner=None, respondent=None) for row in rows]
         self.store.add_search(self.run_id, asdict(self.loc), asdict(self.spec), res["attempts"], res["total"],
                               rows)

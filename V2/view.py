@@ -14,7 +14,7 @@ import os
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from .config import COMPLETE, SCRAPE_MODES
+from .config import COMPLETE, capture_scope
 from .parsers import to_iso
 
 E = html.escape
@@ -89,7 +89,7 @@ def render(case: Dict[str, Any], run_dir: str = "", *, pdf_url=None) -> str:
     pet = "; ".join(p.get("name", "") for p in c.get("petitioners", []))
     res = "; ".join(p.get("name", "") for p in c.get("respondents", []))
     complete = c.get("complete") == 1
-    scope = SCRAPE_MODES[c.get("scrape_mode", COMPLETE)]
+    scope = capture_scope(c.get("scrape_mode", COMPLETE))
     excluded = set(scope.excluded)
     flags = c.get("flags") or {}
     warn = list(c.get("warnings") or []) + [f"missing: {m}" for m in (c.get("missing") or [])]

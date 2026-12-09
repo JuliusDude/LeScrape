@@ -11,6 +11,11 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
 COMPLETE = "complete"
 CASE_HEARINGS = "case_hearings"
 FINAL_JUDGMENTS = "final_judgments"
+CUSTOM_PREFIX = "custom:"
+CAPTURE_SECTIONS = (
+    "hearings", "other_orders", "final_orders_and_judgments", "parties", "acts",
+    "interim_applications", "ack", "processes", "main_matters", "extra_sections",
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +32,28 @@ SCRAPE_MODES = {
                                   ("hearings", "parties", "acts", "interim_orders", "interim_applications",
                                    "ack", "processes", "main_matters", "extra_sections")),
 }
+
+
+def capture_scope(mode: str) -> CaptureScope:
+    if mode in SCRAPE_MODES:
+        return SCRAPE_MODES[mode]
+    selected = set(mode.removeprefix(CUSTOM_PREFIX).split(","))
+    excluded = [section for section in CAPTURE_SECTIONS if section not in selected]
+    if {"other_orders", "final_orders_and_judgments"}.isdisjoint(selected):
+        excluded.append("orders")
+    if "hearings" in excluded:
+        excluded.append("hearing_proceedings")
+    return CaptureScope("Selected Case Data", tuple(excluded))
+
+
+def selection_mode(sections: list[str]) -> str:
+    if (not isinstance(sections, list) or not sections
+            or any(not isinstance(section, str) or section not in CAPTURE_SECTIONS for section in sections)
+            or len(set(sections)) != len(sections)):
+        raise ValueError("Select at least one valid case data option.")
+    if len(sections) == len(CAPTURE_SECTIONS):
+        return COMPLETE
+    return CUSTOM_PREFIX + ",".join(section for section in CAPTURE_SECTIONS if section in sections)
 
 
 @dataclass
@@ -81,7 +108,9 @@ class Config:
     scrape_mode: str = COMPLETE
 
     def __post_init__(self):
-        if not isinstance(self.scrape_mode, str) or self.scrape_mode not in SCRAPE_MODES:
+        if isinstance(self.scrape_mode, str) and self.scrape_mode.startswith(CUSTOM_PREFIX):
+            self.scrape_mode = selection_mode(self.scrape_mode.removeprefix(CUSTOM_PREFIX).split(","))
+        elif not isinstance(self.scrape_mode, str) or self.scrape_mode not in SCRAPE_MODES:
             raise ValueError("scrape_mode must be one of: " + ", ".join(SCRAPE_MODES))
 
     def to_dict(self):

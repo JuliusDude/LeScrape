@@ -4,9 +4,10 @@ import "./style.css";
 import Results from "./Results";
 import SaveRun from "./SaveRun";
 import CourtSelect from "./CourtSelect";
-import {captureModes} from "./captureModes";
+import {captureDownloads,captureLabel,captureSections} from "./captureModes";
 
-const defaults={state:"",district:"",complex:"",establishment:"",type:"",complexValue:"",flag:"Y",year:"2023",status:"Disposed",limit:"100",scrape_mode:"complete"};
+const allSections=Object.keys(captureSections);
+const defaults={state:"",district:"",complex:"",establishment:"",type:"",complexValue:"",flag:"Y",year:"2023",status:"Disposed",limit:"100",capture_sections:allSections};
 const clock=s=>[Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":");
 
 function describeIssue(event){
@@ -55,11 +56,15 @@ function App(){
     return <CourtSelect {...{level,label,query,enabled}} value={level==="complex"?form.complexValue:form[level]} onChange={choose}/>;
   }
   const elapsed=job.started?Math.max(0,Math.floor((job.ended||Date.now()/1000)-job.started)):0;
-  const scope=job.scrape_mode||form.scrape_mode;
+  const selected=form.capture_sections;
+  const allSelected=selected.length===allSections.length;
+  const scope=job.scrape_mode||(allSelected?"complete":`custom:${selected.join(",")}`);
   const completeLabel=scope==="complete"?"Complete cases":"Cases complete for mode";
   const completeCount=job.mode_complete??job.complete;
-  const downloads=["cases.csv","cases.xlsx",...(scope!=="final_judgments"?["hearings.csv"]:[]),
-    ...(scope!=="case_hearings"?["orders.csv"]:[]),...(scope!=="complete"?["capture.json"]:[])];
+  const downloads=captureDownloads(scope);
+  function selectSections(sections){
+    setForm(previous=>({...previous,capture_sections:sections}));
+  }
   function configure(){
     location.hash="capture";
     requestAnimationFrame(()=>requestAnimationFrame(()=>document.getElementById("configuration")?.scrollIntoView()));
@@ -68,13 +73,23 @@ function App(){
 
   <div className="layout"><form id="configuration" className="card" onSubmit={e=>{e.preventDefault();post("/api/run",form);}}><small>Capture settings</small><h2>Run configuration</h2><fieldset disabled={!idle||sending||offline}><legend>Court jurisdiction</legend><div className="grid">{court("state","State")}{court("district","District")}{court("complex","Court complex")}{court("establishment","Establishment")}</div></fieldset><fieldset disabled={!idle||sending||offline}><legend>Case selection</legend><div className="grid">{court("type","Case type")}{field("year","Filing year")}{field("status","Case status",["Disposed","Pending","Both"])}</div></fieldset>
   <fieldset className="captureModes" disabled={!idle||sending||offline}><legend>Select Case Data to Scrape</legend>
-    {Object.entries(captureModes).map(([id,mode])=><label key={id}>
-      <input type="radio" name="scrape_mode" value={id} checked={form.scrape_mode===id}
-        onChange={()=>setForm(previous=>({...previous,scrape_mode:id}))}/>
-      <span><strong>{mode.label}</strong><span>{mode.description}</span></span>
-    </label>)}
-  </fieldset><button disabled={!idle||sending||offline||!form.type}>Find matching cases</button></form>
-  <section className="monitor"><div className="monitorHead"><small>LIVE MONITOR</small><strong role="status">{offline?"Disconnected":job.state}</strong></div><h2>Run progress</h2><div className="count">{job.saved||0}<span> / {job.summary?.scheduled??job.limit??job.available??"—"}</span></div><p>Cases saved</p><progress value={job.saved||0} max={job.summary?.scheduled||job.limit||Number(form.limit)||1}/><dl><div><dt>Capture mode</dt><dd>{captureModes[scope].label}</dd></div><div><dt>Elapsed time</dt><dd>{clock(elapsed)}</dd></div><div><dt>{completeLabel}</dt><dd>{completeCount||0}</dd></div><div><dt>Request ceiling</dt><dd>1 / sec</dd></div></dl>
+    <label>
+      <input type="checkbox" checked={allSelected}
+        ref={input=>{if(input)input.indeterminate=selected.length>0&&!allSelected;}}
+        onChange={event=>selectSections(event.target.checked?allSections:[])}/>
+      <strong>All case data</strong>
+    </label>
+    <div className="captureOptions">
+      {Object.entries(captureSections).map(([id,label])=><label key={id}>
+        <input type="checkbox" name="capture_sections" value={id} checked={selected.includes(id)}
+          onChange={event=>selectSections(event.target.checked?[...selected,id]:selected.filter(section=>section!==id))}/>
+        <span>{label}</span>
+      </label>)}
+    </div>
+    <p className="captureHint">Basic case information is included with every selection.</p>
+    {!selected.length&&<p className="captureHint" role="status">Select at least one option to continue.</p>}
+  </fieldset><button disabled={!idle||sending||offline||!form.type||!selected.length}>Find matching cases</button></form>
+  <section className="monitor"><div className="monitorHead"><small>LIVE MONITOR</small><strong role="status">{offline?"Disconnected":job.state}</strong></div><h2>Run progress</h2><div className="count">{job.saved||0}<span> / {job.summary?.scheduled??job.limit??job.available??"—"}</span></div><p>Cases saved</p><progress value={job.saved||0} max={job.summary?.scheduled||job.limit||Number(form.limit)||1}/><dl><div><dt>Capture mode</dt><dd>{captureLabel(scope)}</dd></div><div><dt>Elapsed time</dt><dd>{clock(elapsed)}</dd></div><div><dt>{completeLabel}</dt><dd>{completeCount||0}</dd></div><div><dt>Request ceiling</dt><dd>1 / sec</dd></div></dl>
   {offline&&<p role="alert">Connection to the dashboard was lost. Showing the last known status and retrying automatically.</p>}
   {job.progressError&&<p role="alert">{job.progressError}</p>}
   {job.events?.length>0&&<section className="issues" aria-label="Scraping issues"><h3>Run issues and recoveries</h3>
