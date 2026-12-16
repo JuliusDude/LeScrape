@@ -512,17 +512,20 @@ class Pipeline:
         failed: List[Dict[str, Any]] = []
         n = max(1, min(self.cfg.workers, len(rows)))
         threads = []
-        for i in range(n):
-            t = threading.Thread(target=self._worker, args=(i, q, failed, reuse if i == 0 else None),
-                                 name=f"worker-{i}", daemon=True)
-            t.start()
-            threads.append(t)
         try:
+            for i in range(n):
+                t = threading.Thread(target=self._worker, args=(i, q, failed, reuse if i == 0 else None),
+                                     name=f"worker-{i}", daemon=True)
+                t.start()
+                threads.append(t)
             for t in threads:
                 while t.is_alive():
                     t.join(0.5)
-        except KeyboardInterrupt:
+        except BaseException:
             self.stop.set()
+            self.guard.cancel()
+            for t in threads:
+                t.join()
             raise
         leftovers = []
         while True:

@@ -1,6 +1,7 @@
 """Local browser interface for V2. Start from the repository with python -m webapp.server."""
 import base64
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -12,18 +13,19 @@ from flask import Flask, abort, jsonify, request, send_from_directory
 from V2.config import COMPLETE, FINAL_JUDGMENTS, SCRAPE_MODES, Config, Location, SearchSpec, selection_mode
 from V2.export import export_all
 from V2.pipeline import Pipeline
+from V2.run_lock import ScrapeInProgress, reserve_scrape
 
 ROOT = Path(__file__).resolve().parent
-OUTPUT = ROOT.parent / "V2" / "output"
 app = Flask(__name__, static_folder=None)
 app.config.update(MAX_CONTENT_LENGTH=8192, TRUSTED_HOSTS=["localhost", "127.0.0.1"])
-from .results import library
-app.register_blueprint(library)
+from . import results
+app.register_blueprint(results.library)
 from .catalog import catalog
 app.add_url_rule("/api/options/<level>", view_func=catalog)
 lock = threading.Condition()
 job = {"state": "Ready"}
 active = {"Starting", "Running", "Awaiting CAPTCHA", "Choose limit", "Exporting"}
+INPUT_TIMEOUT_SECONDS = 600
 
 
 @app.before_request
@@ -71,7 +73,8 @@ class BrowserSolver:
             if job.get("challengeAnswered"):
                 issue("Warning", "CAPTCHA", "The search requires another CAPTCHA. Enter the new challenge.")
             job.update(state="Awaiting CAPTCHA", image=base64.b64encode(image).decode(), challenge=secrets.token_hex(8), answer=None)
-            lock.wait_for(lambda: job["answer"] is not None)
+            if not lock.wait_for(lambda: job["answer"] is not None, timeout=INPUT_TIMEOUT_SECONDS):
+                raise TimeoutError("CAPTCHA entry timed out. Start a new capture.")
             answer = job.pop("answer")
             job.update(state="Running", image=None, challenge=None)
             return answer
@@ -88,7 +91,8 @@ class BrowserPipeline(Pipeline):
             job.update(available=available)
             if available:
                 job.update(state="Choose limit", selection=secrets.token_hex(8))
-                lock.wait_for(lambda: job.get("limit") is not None)
+                if not lock.wait_for(lambda: job.get("limit") is not None, timeout=INPUT_TIMEOUT_SECONDS):
+                    raise TimeoutError("Case limit selection timed out. Start a new capture.")
                 self.cfg.limit = job["limit"]
         return result
 
@@ -142,8 +146,9 @@ def select_limit():
     return jsonify(accepted=True)
 
 
-def run(config, location, search, directory):
+def run(config, location, search, directory, reservation):
     pipeline = None
+    state = "Failed"
     logger = logging.getLogger("V2")
     handler = RunLog()
     logger.addHandler(handler)
@@ -158,18 +163,21 @@ def run(config, location, search, directory):
             issue("Error", "Case capture", "Case still incomplete or pending at the end of capture.", cnr)
         export_all(pipeline.store, str(directory))
         state = "Complete" if not any(summary.get(k) for k in ("aborted", "failed_final", "incomplete_final")) else "Partial"
-        with lock:
-            job.update(state=state, ended=time.time())
     except Exception as exc:
         with lock:
             stage = job.get("stage", "Starting capture")
             reason = f"{stage} failed ({type(exc).__name__}): {display_reason(exc)}"
             issue("Error", stage, reason)
-            job.update(state="Failed", error=reason, ended=time.time())
+            job["error"] = reason
     finally:
-        logger.removeHandler(handler)
-        if pipeline:
-            pipeline.store.close()
+        try:
+            logger.removeHandler(handler)
+            if pipeline:
+                pipeline.store.close()
+        finally:
+            with lock:
+                reservation.close()
+                job.update(state=state, ended=time.time(), image=None, challenge=None)
 
 
 @app.post("/api/run")
@@ -188,19 +196,80 @@ def start():
             mode = selection_mode(data["capture_sections"])
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
+    output = data.get("output_directory", "")
+    if not isinstance(output, str) or "\x00" in output:
+        return jsonify(error="Enter a valid save folder path."), 400
+    parent = results.OUTPUT
+    if output.strip():
+        parent = Path(output.strip())
+        if not parent.is_absolute():
+            return jsonify(error="Enter the full save folder path."), 400
+        try:
+            parent = parent.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return jsonify(error="Could not resolve the save folder path."), 400
     with lock:
         if job["state"] in active:
             return jsonify(error="A run is already in progress."), 409
-        directory = OUTPUT / ("web_" + time.strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(3))
+        directory = parent / ("web_" + time.strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(3))
         config = Config(max_block_min=0, scrape_mode=mode)
         location = Location(*(str(data[k]) for k in ("state", "district", "complex", "establishment")))
         location.differ_mast_est = "N" if data.get("flag") == "N" else "Y"
         search = SearchSpec(data["type"], str(data["year"]), data["status"])
+        try:
+            reservation = reserve_scrape()
+        except ScrapeInProgress as exc:
+            return jsonify(error=str(exc)), 409
+        except OSError:
+            app.logger.exception("Could not reserve the local scrape lock.")
+            return jsonify(error="Could not reserve the local scrape lock."), 503
+        try:
+            directory.mkdir(parents=True)
+            results.register_run_directory(directory)
+        except OSError:
+            reservation.close()
+            app.logger.exception("Could not prepare the run output folder.")
+            return jsonify(error="Could not create a run folder at that save location. Check the path and write permissions."), 400
+        try:
+            threading.Thread(target=run, args=(config, location, search, directory, reservation),
+                             daemon=True).start()
+        except BaseException:
+            reservation.close()
+            raise
         job.clear()
         job.update(state="Starting", started=time.time(), directory=str(directory), limit=config.limit,
                    scrape_mode=mode)
-        threading.Thread(target=run, args=(config, location, search, directory), daemon=True).start()
     return jsonify(started=True), 202
+
+
+@app.post("/api/folders")
+def browse_folders():
+    data = request.get_json()
+    value = data.get("directory", "") if isinstance(data, dict) else None
+    if not isinstance(value, str) or "\x00" in value:
+        return jsonify(error="Enter a valid save folder path."), 400
+    selected = Path(value.strip()) if value.strip() else results.OUTPUT
+    if not selected.is_absolute():
+        return jsonify(error="Enter the full save folder path."), 400
+    try:
+        if not value.strip() and not selected.is_dir():
+            selected = selected.parent if selected.parent.is_dir() else Path.home()
+        directory = selected.resolve(strict=True)
+        with os.scandir(directory) as entries:
+            children = sorted((entry.name for entry in entries if entry.is_dir(follow_symlinks=False)),
+                              key=str.casefold)
+    except (OSError, RuntimeError, ValueError):
+        return jsonify(error="This folder could not be opened. Choose a different folder or type its path."), 400
+    if os.name == "nt":
+        from ctypes import windll
+
+        mask = windll.kernel32.GetLogicalDrives()
+        drives = [f"{chr(65 + index)}:\\" for index in range(26) if mask & (1 << index)]
+    else:
+        drives = [directory.anchor]
+    return jsonify(directory=str(directory),
+                   parent=str(directory.parent) if directory != directory.parent else None,
+                   drives=drives, folders=[{"name": name, "path": str(directory / name)} for name in children])
 
 
 @app.post("/api/captcha")
@@ -222,7 +291,7 @@ def status():
     with lock:
         result = {k: v for k, v in job.items() if k != "answer"}
     result["events"] = list(result.get("events", []))
-    result.update(saved=0, complete=0)
+    result.update(saved=0, complete=0, default_output_directory=str(results.OUTPUT))
     if result.get("directory"):
         db = Path(result["directory"]) / "ecourts.db"
         if db.exists():

@@ -6,6 +6,10 @@ Milestones are listed newest first. Commit IDs identify the corresponding source
 
 <!-- Add user-facing changes here as they land. -->
 
+- Use the folder picker or enter a path to choose a save folder for an individual dashboard run. Runs saved to custom folders appear in Saved cases and the run spreadsheet. Expand Case data to scrape to change the capture selection.
+
+- The dashboard and V2 CLI now allow one capture at a time on the same computer, even across separate processes. A dashboard run releases its slot if it waits 10 minutes for CAPTCHA entry or case limit selection.
+
 - Select all case data or combine individual capture checkboxes in the dashboard. The scraper skips follow-up requests for unchecked sections and records the selection in saved runs and exports. Existing CLI capture modes remain available via `python -m V2 run --scrape-mode`.
 
 - Added spreadsheet analysis for each capture run. Filter cases, drill into pivot totals and distributions, compare decision times and pending-case ages, and explore hearings and orders. Save named views in your browser or export filtered rows and visible columns as CSV with run and capture dates.

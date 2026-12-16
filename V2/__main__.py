@@ -77,6 +77,7 @@ def main(argv=None) -> int:
     from .captcha import make_solver
     from .export import export_all
     from .pipeline import Pipeline
+    from .run_lock import ScrapeInProgress, reserve_scrape
     from .store import CaptureModeMismatch
     cfg = Config(max_rps=args.max_rps, workers=args.workers, limit=args.limit, resume=args.resume,
                  follow_main_matters=args.follow_main_matters, fetch_pdfs=not args.no_pdfs,
@@ -84,18 +85,24 @@ def main(argv=None) -> int:
                  start_rps=args.start_rps, max_block_min=args.max_block_min, scrape_mode=args.scrape_mode)
     loc = Location(args.state, args.dist, args.complex, args.est)
     spec = SearchSpec(args.case_type, args.year, args.status)
-    pipe = Pipeline(cfg, loc, spec, args.out, solver=make_solver(args.solver, cfg.captcha_length))
     try:
-        summary = pipe.run()
-        print(json.dumps(summary, indent=2))
-        if not args.no_export:
-            print(json.dumps(export_all(pipe.store, args.out)))
-        return exit_code(summary)
-    except CaptureModeMismatch as exc:
+        reservation = reserve_scrape()
+    except (ScrapeInProgress, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    finally:
-        pipe.store.close()
+    with reservation:
+        pipe = Pipeline(cfg, loc, spec, args.out, solver=make_solver(args.solver, cfg.captcha_length))
+        try:
+            summary = pipe.run()
+            print(json.dumps(summary, indent=2))
+            if not args.no_export:
+                print(json.dumps(export_all(pipe.store, args.out)))
+            return exit_code(summary)
+        except CaptureModeMismatch as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        finally:
+            pipe.store.close()
 
 
 if __name__ == "__main__":

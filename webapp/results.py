@@ -12,12 +12,48 @@ from V2.store import Store
 
 library = Blueprint("library", __name__)
 OUTPUT = Path(__file__).resolve().parents[1] / "V2" / "output"
+WEB_RUN = re.compile(r"web_\d{8}_\d{6}_[0-9a-f]{6}")
+
+
+def register_run_directory(directory):
+    if directory.parent != OUTPUT:
+        registry = OUTPUT / ".run_locations"
+        registry.mkdir(parents=True, exist_ok=True)
+        with (registry / (directory.name + ".txt")).open("x", encoding="utf-8") as entry:
+            entry.write(str(directory))
+
+
+def web_run_directory(run):
+    if not WEB_RUN.fullmatch(run):
+        return None
+    try:
+        entry = OUTPUT / ".run_locations" / (run + ".txt")
+        registered = Path(entry.read_text(encoding="utf-8"))
+        if registered.is_absolute() and registered.name == run:
+            return registered
+    except (OSError, ValueError):
+        pass
+    return OUTPUT / run
 
 
 def runs():
     indexes = [*OUTPUT.glob("*/json/index.json"), *OUTPUT.glob("*/*/json/index.json")]
-    return {"~".join(p.parent.parent.relative_to(OUTPUT).parts): p.parent
-            for p in sorted(indexes, key=lambda path: path.stat().st_mtime, reverse=True)}
+    directories = {"~".join(index.parent.parent.relative_to(OUTPUT).parts): index.parent
+                   for index in indexes}
+    for entry in (OUTPUT / ".run_locations").glob("*.txt"):
+        directory = web_run_directory(entry.stem)
+        if directory is not None:
+            if directory.is_relative_to(OUTPUT):
+                directories.pop("~".join(directory.relative_to(OUTPUT).parts), None)
+            directories[entry.stem] = directory / "json"
+    available = []
+    for run, directory in directories.items():
+        try:
+            modified = (directory / "index.json").stat().st_mtime
+        except OSError:
+            continue
+        available.append((modified, run, directory))
+    return {run: directory for _, run, directory in sorted(available, reverse=True)}
 
 
 def folder(run):
@@ -67,9 +103,8 @@ def save_run(run):
 @library.get("/api/results/<run>/sheet")
 def case_sheet(run):
     # A current web capture has a database before its export appears in runs().
-    if re.fullmatch(r"web_\d{8}_\d{6}_[0-9a-f]{6}", run):
-        directory = OUTPUT / run
-    else:
+    directory = web_run_directory(run)
+    if directory is None:
         directory = folder(run).parent
     db = directory / "ecourts.db"
     if not db.is_file():

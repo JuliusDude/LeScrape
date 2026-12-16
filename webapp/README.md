@@ -7,9 +7,11 @@ From the LeScrape repository, install V2's dependencies and Flask. Build the Rea
     npm --prefix webapp run build
     python -m webapp.server
 
-Open http://127.0.0.1:8765. Select the state, district, court complex, establishment (where applicable), case type, filing year, status and limit. Select Run scraper and answer the portal challenge in the monitor. Keep the server running during capture. Each run saves its database, source responses, PDFs and exports in a separate V2/output/web_* directory. The interface uses one worker and a ceiling of one request per second.
+Open http://127.0.0.1:8765. Select the state, district, court complex, establishment (where applicable), case type, filing year, and status. Select Find matching cases, answer the portal challenge in the monitor, and choose a case limit. Keep the server running during capture. The interface uses one worker and a ceiling of one request per second.
 
-Under **Select Case Data to Scrape**, leave **All case data** selected for a full capture, or clear it and check the sections you need. Basic case information is included with every selection. Orders and judgments download PDFs when available. The monitor, saved runs, and spreadsheet show the selection. Specialized captures include a scope report and only the applicable output tables.
+Select **Browse…** under **Save location** to navigate local drives and folders, enter a full local directory path, or leave the field blank to use `V2/output`. LeScrape creates a new `web_*` subfolder for the database, source responses, PDFs and exports. The run monitor shows the resulting folder, and Saved cases can open it after export.
+
+Expand **Case data to scrape** and leave **All case data** selected for a full capture, or clear it and check the sections you need. Basic case information is included with every selection. Orders and judgments download PDFs when available. The monitor, saved runs, and spreadsheet show the selection. Specialized captures include a scope report and only the applicable output tables.
 
 # Case storage
 

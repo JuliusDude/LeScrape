@@ -198,6 +198,7 @@ class BlockGuard:
         self.epoch = 0
         self.blocked = False
         self.aborted = False
+        self._cancelled = False
         self.blocks = 0
         self.probes = 0
         self.consecutive = 0
@@ -257,11 +258,17 @@ class BlockGuard:
         with self._hs:
             yield
 
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+
     def wait_clear(self, probe: Callable[[], bool]) -> None:
         while True:
             do_probe = False
             rem = 0.0
             with self._lock:
+                if self._cancelled:
+                    raise BlockedAbort("capture cancelled")
                 if self.aborted:
                     raise BlockedAbort("aborted: blocked too long")
                 if not self.blocked:

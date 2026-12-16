@@ -3,6 +3,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,6 +20,7 @@ from V2.http import EcourtsSession
 from V2.parsers import classify_order
 from V2.pipeline import Pipeline
 from V2.ratelimit import RateLimiter
+from V2 import run_lock
 from V2.store import CaptureModeMismatch, Store
 from V2.tests import fakes
 from V2.view import render
@@ -262,7 +265,10 @@ class TestCaptureModes(unittest.TestCase):
         args = {"state": "3", "district": "20", "complex": "1030135", "establishment": "3",
                 "type": "23^3", "year": "2023", "status": "Disposed"}
         headers = {"Origin": "http://localhost"}
-        with patch.object(server.threading, "Thread") as thread, patch.dict(server.job, {"state": "Ready"}, clear=True):
+        with (patch.object(server.threading, "Thread") as thread,
+              patch.object(run_lock, "LOCK_PATH", self.root / "capture.lock"),
+              patch.object(server.results, "OUTPUT", self.root / "default"),
+              patch.dict(server.job, {"state": "Ready"}, clear=True)):
             client = server.app.test_client()
             for invalid in ("other", None, ["complete"]):
                 rejected = client.post("/api/run", json=dict(args, scrape_mode=invalid), headers=headers)
@@ -279,8 +285,11 @@ class TestCaptureModes(unittest.TestCase):
                 server.job["state"] = "Ready"
                 accepted = client.post("/api/run", json=dict(args, **fields), headers=headers)
                 self.assertEqual(accepted.status_code, 202)
-                self.assertEqual(thread.call_args.kwargs["args"][0].scrape_mode, expected)
-                self.assertEqual(client.get("/api/status").get_json()["scrape_mode"], expected)
+                worker_args = thread.call_args.kwargs["args"]
+                with worker_args[-1]:
+                    self.assertEqual(worker_args[0].scrape_mode, expected)
+                    self.assertEqual(worker_args[3].parent, self.root / "default")
+                    self.assertEqual(client.get("/api/status").get_json()["scrape_mode"], expected)
         parser = build_parser()
         self.assertEqual(parser.parse_args(["run"]).scrape_mode, COMPLETE)
         self.assertEqual(parser.parse_args(["run", "--scrape-mode", FINAL_JUDGMENTS]).scrape_mode, FINAL_JUDGMENTS)
@@ -291,3 +300,106 @@ class TestCaptureModes(unittest.TestCase):
             empty.mkdir()
             self.assertEqual(main(["export", "--out", str(empty)]), 0)
         self.assertTrue((empty / "cases.csv").is_file())
+
+    def test_custom_saved_run_appears_in_dashboard(self):
+        from webapp import server
+
+        default = self.root / "default"
+        destination = self.root / "My captures"
+        args = {"state": "3", "district": "20", "complex": "1030135", "establishment": "3",
+                "type": "23^3", "year": "2023", "status": "Disposed"}
+        headers = {"Origin": "http://localhost"}
+        with (patch.object(run_lock, "LOCK_PATH", self.root / "capture.lock"),
+              patch.object(server.results, "OUTPUT", default),
+              patch.dict(server.job, {"state": "Ready"}, clear=True),
+              server.app.test_client() as client):
+            self.assertEqual(client.get("/api/status").get_json()["default_output_directory"], str(default))
+            with patch.object(server.threading, "Thread") as thread:
+                for invalid in ("relative/folder", [], "bad\x00path"):
+                    result = client.post("/api/run", json=dict(args, output_directory=invalid), headers=headers)
+                    self.assertEqual(result.status_code, 400)
+                thread.assert_not_called()
+                result = client.post("/api/run", json=dict(args, output_directory=str(destination)), headers=headers)
+                self.assertEqual(result.status_code, 202)
+                worker_args = thread.call_args.kwargs["args"]
+                directory = worker_args[3]
+                worker_args[-1].close()
+
+            self.assertEqual(directory.parent, destination)
+            self.assertEqual(client.get("/api/status").get_json()["directory"], str(directory))
+            run = directory.name
+            self.assertEqual(client.get(f"/api/results/{run}/sheet").get_json(), [])
+            pipe = self.pipeline(name=directory)
+            self.assertEqual(pipe.run()["ok"], 1)
+            export_all(pipe.store, str(directory))
+            pipe.store.close()
+
+            server.job.update(state="Complete")
+            self.assertEqual(client.get("/download/cases.csv").status_code, 200)
+            # The saved location is available after the server loses its active job state.
+            server.job.clear()
+            server.job.update(state="Ready")
+            self.assertEqual(client.get("/api/results").get_json()[0]["id"], run)
+            self.assertEqual(client.get(f"/api/results/{run}").get_json()[0]["cnr"], CNR)
+            self.assertEqual(client.get(f"/api/results/{run}/sheet").get_json()[0]["cnr"], CNR)
+            self.assertEqual(client.get(f"/results/{run}/case/{CNR}").status_code, 200)
+            self.assertEqual(client.post(f"/api/results/{run}/save", json={}, headers=headers).status_code, 200)
+
+    def test_folder_picker_lists_folders_without_starting_a_run(self):
+        from webapp import server
+
+        existing = self.root / "Capture exports"
+        existing.mkdir()
+        (existing / "December").mkdir()
+        (existing / "cases.csv").write_text("cnr", encoding="utf-8")
+        headers = {"Origin": "http://localhost"}
+        with (patch.dict(server.job, {"state": "Ready"}, clear=True),
+              patch.object(server.results, "OUTPUT", existing),
+              server.app.test_client() as client):
+            response = client.post("/api/folders", json={}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            folder_data = response.get_json()
+            self.assertEqual(Path(folder_data["directory"]), existing)
+            self.assertEqual(Path(folder_data["parent"]), self.root)
+            self.assertEqual([(folder["name"], Path(folder["path"])) for folder in folder_data["folders"]],
+                             [("December", existing / "December")])
+            next_folder = client.post("/api/folders", json={"directory": folder_data["folders"][0]["path"]},
+                                      headers=headers)
+            self.assertEqual(Path(next_folder.get_json()["parent"]), existing)
+            self.assertEqual(client.post("/api/folders", json={"directory": "relative"}, headers=headers).status_code, 400)
+            self.assertEqual(client.post("/api/folders", json={}).status_code, 403)
+            self.assertEqual(server.job["state"], "Ready")
+
+    def test_dashboard_and_other_process_share_capture_lock(self):
+        from webapp import server
+
+        path = self.root / "capture.lock"
+        output = self.root / "rejected"
+        args = {"state": "3", "district": "20", "complex": "1030135", "establishment": "3",
+                "type": "23^3", "year": "2023", "status": "Disposed"}
+        script = """from pathlib import Path
+from unittest.mock import patch
+import sys
+from V2 import run_lock
+from V2.__main__ import main
+
+run_lock.LOCK_PATH = Path(sys.argv[1])
+with patch("V2.pipeline.Pipeline", side_effect=AssertionError("Unexpected scraper startup")):
+    if main(["run", "--out", sys.argv[2]]) != 2:
+        raise AssertionError("The CLI did not reject the concurrent capture")
+"""
+        with patch.object(run_lock, "LOCK_PATH", path), patch.dict(server.job, {"state": "Ready"}, clear=True):
+            with run_lock.reserve_scrape():
+                result = subprocess.run([sys.executable, "-c", script, str(path), str(output)],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("already running", result.stderr)
+                self.assertFalse(output.exists())
+                response = server.app.test_client().post("/api/run", json=args,
+                                                        headers={"Origin": "http://localhost"})
+                self.assertEqual(response.status_code, 409)
+                self.assertIn("already running", response.get_json()["error"])
+                self.assertEqual(server.job["state"], "Ready")
+
+            with run_lock.reserve_scrape() as reservation:
+                self.assertFalse(reservation.closed)

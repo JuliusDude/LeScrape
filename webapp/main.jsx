@@ -4,10 +4,11 @@ import "./style.css";
 import Results from "./Results";
 import SaveRun from "./SaveRun";
 import CourtSelect from "./CourtSelect";
+import FolderPicker from "./FolderPicker";
 import {captureDownloads,captureLabel,captureSections} from "./captureModes";
 
 const allSections=Object.keys(captureSections);
-const defaults={state:"",district:"",complex:"",establishment:"",type:"",complexValue:"",flag:"Y",year:"2023",status:"Disposed",limit:"100",capture_sections:allSections};
+const defaults={state:"",district:"",complex:"",establishment:"",type:"",complexValue:"",flag:"Y",year:"2023",status:"Disposed",limit:"100",capture_sections:allSections,output_directory:""};
 const clock=s=>[Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n=>String(n).padStart(2,"0")).join(":");
 
 function describeIssue(event){
@@ -27,12 +28,33 @@ function App(){
   const [view,setView]=useState(currentView);
   useEffect(()=>{const change=()=>setView(currentView());window.addEventListener("hashchange",change);return ()=>window.removeEventListener("hashchange",change);},[]);
   const [form,setForm]=useState(defaults),[job,setJob]=useState({state:"Connecting"}),[answer,setAnswer]=useState(""),[error,setError]=useState(""),[offline,setOffline]=useState(false),[sending,setSending]=useState(false);
+  const [pickingFolder,setPickingFolder]=useState(false);
   useEffect(()=>{let mounted=true,timer; async function poll(){try{const r=await fetch("/api/status",{cache:"no-store"});if(!r.ok)throw Error();const next=await r.json();if(mounted){setJob(next);setOffline(false);}}catch{if(mounted)setOffline(true);}finally{if(mounted)timer=setTimeout(poll,1000);}}poll();return()=>{mounted=false;clearTimeout(timer);};},[]);
   useEffect(()=>setAnswer(""),[job.challenge]);
   const [limit,setLimit]=useState("");
   useEffect(()=>{if(job.state==="Choose limit")setLimit(String(Math.min(100,job.available)));},[job.selection]);
   const idle=["Ready","Complete","Partial","Failed"].includes(job.state);
-  async function post(path,payload){setSending(true);setError("");try{const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||"Request was rejected. Check the current run status.");const updated=await fetch("/api/status");setJob(await updated.json());}catch(e){setError(e.message);}finally{setSending(false);}}
+  const formDisabled=!idle||sending||offline||pickingFolder;
+  async function requestJson(path,payload,fallback){
+    const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok)throw Error(data.error||fallback);
+    return data;
+  }
+  async function post(path,payload){
+    setSending(true);
+    setError("");
+    try {
+      await requestJson(path,payload,"Request was rejected. Check the current run status.");
+      if(path==="/api/run")setForm(previous=>({...previous,output_directory:""}));
+      const updated=await fetch("/api/status");
+      setJob(await updated.json());
+    } catch(error) {
+      setError(error.message);
+    } finally {
+      setSending(false);
+    }
+  }
   function field(key,label,options){const props={value:form[key],onChange:e=>setForm({...form,[key]:e.target.value}),required:true};return <label>{label}{options?<select {...props}>{options.map(o=><option key={o}>{o}</option>)}</select>:<input {...props} pattern={key==="type"?"[0-9]+(\\^[0-9]+)?":"[0-9]+"} inputMode={key==="type"?"text":"numeric"}/>}</label>;}
   const hierarchy=["state","district","complex","establishment","type"];
   function court(level,label){
@@ -71,8 +93,22 @@ function App(){
   }
   return <><header className="siteHead"><div className="headInner"><a href="#capture" className="brand">LeScrape<i aria-hidden="true"/></a><nav className="appNav"><a href="#capture" aria-current={view==="capture"?"page":undefined}>Capture</a><a href="#results" aria-current={view==="results"?"page":undefined}>Saved cases</a><a href="#sheet" aria-current={view==="sheet"?"page":undefined}>Spreadsheet</a></nav><button className="headerCta" onClick={configure}>Configure run ↗</button></div></header>{view!=="capture"?<Results sheet={view==="sheet"} job={job}/>:<main className="capturePage">
 
-  <div className="layout"><form id="configuration" className="card" onSubmit={e=>{e.preventDefault();post("/api/run",form);}}><small>Capture settings</small><h2>Run configuration</h2><fieldset disabled={!idle||sending||offline}><legend>Court jurisdiction</legend><div className="grid">{court("state","State")}{court("district","District")}{court("complex","Court complex")}{court("establishment","Establishment")}</div></fieldset><fieldset disabled={!idle||sending||offline}><legend>Case selection</legend><div className="grid">{court("type","Case type")}{field("year","Filing year")}{field("status","Case status",["Disposed","Pending","Both"])}</div></fieldset>
-  <fieldset className="captureModes" disabled={!idle||sending||offline}><legend>Select Case Data to Scrape</legend>
+  <div className="layout">
+  <form id="configuration" className="card" onSubmit={e=>{e.preventDefault();if(!formDisabled)post("/api/run",form);}}>
+    <h2>Run configuration</h2>
+    <fieldset className="configurationSection" disabled={formDisabled}>
+      <legend>Court and case</legend>
+      <div className="grid courtFields">
+        {court("state","State")}{court("district","District")}{court("complex","Court complex")}{court("establishment","Establishment")}
+      </div>
+      <div className="caseFields">
+        {court("type","Case type")}{field("year","Filing year")}{field("status","Case status",["Disposed","Pending","Both"])}
+      </div>
+    </fieldset>
+    <details className="captureSelection">
+      <summary><span className="selectionSummary"><strong>Case data to scrape</strong>
+        <span>{allSelected?"All case data":`${selected.length} of ${allSections.length} selected`}</span></span></summary>
+      <fieldset className="captureModes" aria-label="Select case data to scrape" disabled={formDisabled}>
     <label>
       <input type="checkbox" checked={allSelected}
         ref={input=>{if(input)input.indeterminate=selected.length>0&&!allSelected;}}
@@ -88,10 +124,33 @@ function App(){
     </div>
     <p className="captureHint">Basic case information is included with every selection.</p>
     {!selected.length&&<p className="captureHint" role="status">Select at least one option to continue.</p>}
-  </fieldset><button disabled={!idle||sending||offline||!form.type||!selected.length}>Find matching cases</button></form>
+      </fieldset>
+    </details>
+    <fieldset className="configurationSection" disabled={formDisabled}>
+      <legend>Save location</legend>
+      <div className="saveFolder">
+        <input name="output_directory" aria-label="Save folder for this run" value={form.output_directory}
+          placeholder="Use default folder" spellCheck={false} aria-describedby="save-folder-help"
+          onChange={event=>setForm(previous=>({...previous,output_directory:event.target.value}))}/>
+        <button type="button" onClick={()=>setPickingFolder(true)}>Browse…</button>
+      </div>
+      <p className="captureHint folderHint" id="save-folder-help">
+        {form.output_directory?"This run gets a new subfolder here.":job.default_output_directory||"V2/output"}
+      </p>
+    </fieldset>
+    <button disabled={formDisabled||!form.type||!selected.length}>Find matching cases</button>
+    {error&&<p role="alert">{error}</p>}
+  </form>
+  {pickingFolder&&<FolderPicker initialDirectory={form.output_directory}
+    onClose={()=>setPickingFolder(false)}
+    onChoose={directory=>{
+      setForm(previous=>({...previous,output_directory:directory}));
+      setPickingFolder(false);
+    }}/>}
   <section className="monitor"><div className="monitorHead"><small>LIVE MONITOR</small><strong role="status">{offline?"Disconnected":job.state}</strong></div><h2>Run progress</h2><div className="count">{job.saved||0}<span> / {job.summary?.scheduled??job.limit??job.available??"—"}</span></div><p>Cases saved</p><progress value={job.saved||0} max={job.summary?.scheduled||job.limit||Number(form.limit)||1}/><dl><div><dt>Capture mode</dt><dd>{captureLabel(scope)}</dd></div><div><dt>Elapsed time</dt><dd>{clock(elapsed)}</dd></div><div><dt>{completeLabel}</dt><dd>{completeCount||0}</dd></div><div><dt>Request ceiling</dt><dd>1 / sec</dd></div></dl>
   {offline&&<p role="alert">Connection to the dashboard was lost. Showing the last known status and retrying automatically.</p>}
   {job.progressError&&<p role="alert">{job.progressError}</p>}
+  {job.directory&&<p className="path"><strong>Run folder</strong><br/>{job.directory}</p>}
   {job.events?.length>0&&<section className="issues" aria-label="Scraping issues"><h3>Run issues and recoveries</h3>
     {job.state==="Complete"&&<p><strong>Capture finished. {completeCount} cases complete for the selected mode.</strong></p>}
     <p role="status">{job.eventCount} events · Latest {job.events.length} shown</p><ol>{job.events.slice().reverse().map(event=><li key={event.id}>
@@ -104,7 +163,7 @@ function App(){
   </form>}
   {job.state==="Awaiting CAPTCHA"&&<form className="captcha" onSubmit={e=>{e.preventDefault();post("/api/captcha",{challenge:job.challenge,text:answer});}}><label>Enter the portal CAPTCHA<img alt="Portal CAPTCHA" src={"data:image/png;base64,"+job.image}/><input required pattern="[A-Za-z0-9]{6}" maxLength="6" value={answer} onChange={e=>setAnswer(e.target.value)}/></label><button disabled={sending}>Submit answer</button></form>}
   {["Partial","Complete"].includes(job.state)&&completeCount>0&&<SaveRun key={job.directory} run={job.directory.split(/[\\/]/).pop()}/>}
-  {["Partial","Complete"].includes(job.state)&&<div className="downloads">{downloads.map(name=><a href={"/download/"+name} key={name}>{name}</a>)}</div>}{job.directory&&<a className="sheetLink" href="#sheet">View run spreadsheet</a>}{job.directory&&<p className="path">{job.directory}</p>}</section></div>{(error||job.error)&&<p role="alert">{error||job.error}</p>}
+  {["Partial","Complete"].includes(job.state)&&<div className="downloads">{downloads.map(name=><a href={"/download/"+name} key={name}>{name}</a>)}</div>}{job.directory&&<a className="sheetLink" href="#sheet">View run spreadsheet</a>}{job.error&&<p role="alert">{job.error}</p>}</section></div>
   <section className="metrics" aria-label="Current run statistics">{[
     ["Cases available",job.available??"—"],["Cases captured",job.saved??"—"],[completeLabel,completeCount??"—"],
     ["Elapsed time",clock(elapsed)],["Request ceiling","1 / sec"]
