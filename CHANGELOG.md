@@ -6,7 +6,17 @@ Milestones are listed newest first. Commit IDs identify the corresponding source
 
 <!-- Add user-facing changes here as they land. -->
 
-- Use the folder picker or enter a path to choose a save folder for an individual dashboard run. Runs saved to custom folders appear in Saved cases and the run spreadsheet. Expand Case data to scrape to change the capture selection.
+- Cancel a search at the case-limit step to edit the capture settings. While a pause is pending, the monitor shows that the current case is finishing and offers Keep running.
+
+- The dashboard starts with a blank filing year and asks you to select a case status before searching.
+
+- Save to DB is available for All case data runs in the monitor, Saved cases, and Spreadsheet. Runs with a custom selection remain available in Saved cases.
+
+- Start a dashboard capture at a specific CNR or case number. The case limit includes the starting case and continues in portal result order.
+
+- Pause a dashboard capture from the top of the run monitor after the current case finishes, or resume it from the next case. Use Clear to restore the run settings when the dashboard is idle.
+
+- Use the folder picker or enter a path to choose a save folder for an individual dashboard run. Runs saved to custom folders appear in Saved cases and the run spreadsheet. Expand Case data to scrape to change the capture selection in a compact checklist.
 
 - The dashboard and V2 CLI now allow one capture at a time on the same computer, even across separate processes. A dashboard run releases its slot if it waits 10 minutes for CAPTCHA entry or case limit selection.
 

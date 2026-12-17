@@ -12,7 +12,7 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, request, send_from_directory
 from V2.config import COMPLETE, FINAL_JUDGMENTS, SCRAPE_MODES, Config, Location, SearchSpec, selection_mode
 from V2.export import export_all
-from V2.pipeline import Pipeline
+from V2.pipeline import Pipeline, ordered_case_rows
 from V2.run_lock import ScrapeInProgress, reserve_scrape
 
 ROOT = Path(__file__).resolve().parent
@@ -24,7 +24,7 @@ from .catalog import catalog
 app.add_url_rule("/api/options/<level>", view_func=catalog)
 lock = threading.Condition()
 job = {"state": "Ready"}
-active = {"Starting", "Running", "Awaiting CAPTCHA", "Choose limit", "Exporting"}
+active = {"Starting", "Running", "Pausing", "Paused", "Awaiting CAPTCHA", "Choose limit", "Cancelling", "Exporting"}
 INPUT_TIMEOUT_SECONDS = 600
 
 
@@ -80,22 +80,41 @@ class BrowserSolver:
             return answer
 
 
+class SearchCancelled(Exception):
+    """The user cancelled before any cases were scheduled."""
+
+
 class BrowserPipeline(Pipeline):
     def search(self, session):
         with lock:
             job["stage"] = "Portal search"
         result = super().search(session)
-        available = len({row["cnr"] for row in result["rows"]
-                         if row.get("cnr") and row.get("view_params")})
+        candidates = [(row["cnr"], row.get("case_number") or "") for row in ordered_case_rows(result["rows"])]
+        available = len(candidates)
         with lock:
             job.update(available=available)
             if available:
-                job.update(state="Choose limit", selection=secrets.token_hex(8))
-                if not lock.wait_for(lambda: job.get("limit") is not None, timeout=INPUT_TIMEOUT_SECONDS):
-                    raise TimeoutError("Case limit selection timed out. Start a new capture.")
+                job.update(state="Choose limit", selection=secrets.token_hex(8), case_candidates=candidates)
+                lock.notify_all()
+                try:
+                    if not lock.wait_for(lambda: job.get("limit") is not None or job["state"] == "Cancelling",
+                                         timeout=INPUT_TIMEOUT_SECONDS):
+                        raise TimeoutError("Case limit selection timed out. Start a new capture.")
+                    if job["state"] == "Cancelling":
+                        raise SearchCancelled()
+                finally:
+                    job.pop("case_candidates", None)
                 self.cfg.limit = job["limit"]
+                self.start_offset = job["start_offset"]
         return result
 
+    def _before_case(self):
+        with lock:
+            if job["state"] == "Pausing":
+                job["state"] = "Paused"
+                lock.notify_all()
+            while job["state"] == "Paused" and not self.stop.is_set():
+                lock.wait(timeout=0.5)
 
     def _save(self, bundles):
         complete = super()._save(bundles)
@@ -141,9 +160,62 @@ def select_limit():
         value = data.get("limit")
         if type(value) is not int or not 1 <= value <= job["available"]:
             return jsonify(error=f"Choose between 1 and {job['available']} cases."), 400
-        job.update(limit=value, state="Running", stage="Case capture")
+        requested = data.get("starting_case", "")
+        if not isinstance(requested, str) or len(requested) > 100:
+            return jsonify(error="Enter a CNR or a full case number."), 400
+        offset = 0
+        starting_case = None
+        if requested.strip():
+            key = re.sub(r"[.\s]+", "", requested).casefold()
+            candidates = job["case_candidates"]
+            matches = [i for i, (cnr, _) in enumerate(candidates) if cnr.casefold() == key]
+            if not matches and key:
+                matches = [i for i, (_, number) in enumerate(candidates)
+                           if re.sub(r"[.\s]+", "", number).casefold() == key]
+            if not matches:
+                return jsonify(error="Starting case was not found in these search results. Check the CNR, case number, or search filters."), 400
+            if len(matches) > 1:
+                return jsonify(error="More than one result has that case number. Enter the CNR to choose the starting case."), 400
+            offset = matches[0]
+            remaining = len(candidates) - offset
+            if value > remaining:
+                available_text = "Only 1 case is available" if remaining == 1 else f"Only {remaining} cases are available"
+                return jsonify(error=f"{available_text} from that starting case. Lower the limit or choose an earlier case."), 400
+            cnr, number = candidates[offset]
+            starting_case = number or cnr
+        job.update(limit=value, start_offset=offset, starting_case=starting_case, state="Running", stage="Case capture")
         lock.notify_all()
     return jsonify(accepted=True)
+
+
+@app.post("/api/cancel-search")
+def cancel_search():
+    data = request.get_json()
+    with lock:
+        if not isinstance(data, dict) or job["state"] != "Choose limit" or data.get("selection") != job["selection"]:
+            return jsonify(error="This search has already ended or started capturing cases."), 409
+        job["state"] = "Cancelling"
+        lock.notify_all()
+    return jsonify(accepted=True)
+
+
+@app.post("/api/pause")
+def pause_capture():
+    data = request.get_json()
+    if not isinstance(data, dict) or type(data.get("paused")) is not bool:
+        return jsonify(error="Choose whether to pause or resume the capture."), 400
+    with lock:
+        if not job.get("control") or data.get("control") != job["control"]:
+            return jsonify(error="This capture is no longer active."), 409
+        if job.get("stage") != "Case capture" or job["state"] not in {"Running", "Pausing", "Paused"}:
+            return jsonify(error="Pause and resume are available during case capture."), 409
+        if data["paused"]:
+            if job["state"] == "Running":
+                job["state"] = "Pausing"
+        else:
+            job["state"] = "Running"
+            lock.notify_all()
+        return jsonify(state=job["state"])
 
 
 def run(config, location, search, directory, reservation):
@@ -163,6 +235,8 @@ def run(config, location, search, directory, reservation):
             issue("Error", "Case capture", "Case still incomplete or pending at the end of capture.", cnr)
         export_all(pipeline.store, str(directory))
         state = "Complete" if not any(summary.get(k) for k in ("aborted", "failed_final", "incomplete_final")) else "Partial"
+    except SearchCancelled:
+        state = "Cancelled"
     except Exception as exc:
         with lock:
             stage = job.get("stage", "Starting capture")
@@ -177,7 +251,10 @@ def run(config, location, search, directory, reservation):
         finally:
             with lock:
                 reservation.close()
+                if state == "Cancelled":
+                    job.clear()
                 job.update(state=state, ended=time.time(), image=None, challenge=None)
+                lock.notify_all()
 
 
 @app.post("/api/run")
@@ -238,7 +315,7 @@ def start():
             raise
         job.clear()
         job.update(state="Starting", started=time.time(), directory=str(directory), limit=config.limit,
-                   scrape_mode=mode)
+                   scrape_mode=mode, control=secrets.token_hex(8))
     return jsonify(started=True), 202
 
 
@@ -289,7 +366,7 @@ def answer():
 @app.get("/api/status")
 def status():
     with lock:
-        result = {k: v for k, v in job.items() if k != "answer"}
+        result = {k: v for k, v in job.items() if k not in {"answer", "case_candidates"}}
     result["events"] = list(result.get("events", []))
     result.update(saved=0, complete=0, default_output_directory=str(results.OUTPUT))
     if result.get("directory"):

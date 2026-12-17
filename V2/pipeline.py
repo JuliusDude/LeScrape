@@ -22,6 +22,16 @@ from .store import Store, now
 log = logging.getLogger("V2.pipeline")
 
 
+def ordered_case_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep the first usable row for each CNR in portal result order."""
+    cases = {}
+    for row in rows:
+        cnr = row.get("cnr")
+        if cnr and row.get("view_params"):
+            cases.setdefault(cnr, row)
+    return list(cases.values())
+
+
 def vb_body(args: List[str], loc: Location) -> Dict[str, str]:
     """Body of home/viewBusiness exactly as the site's viewBusiness() builds it."""
     a = dict(zip(parsers.VB_ARG_NAMES, args))
@@ -385,6 +395,7 @@ class Pipeline:
         self.sessions: List[EcourtsSession] = []
         self.linked_seen: set = set()
         self.linked_lock = threading.Lock()
+        self.start_offset = 0
         self.counters = {"skipped": 0, "linked": 0}
         self.outcome: Dict[str, str] = {}      # cnr -> ok | incomplete | failed | pending (latest attempt)
         self.elapsed_per_case: List[float] = []
@@ -447,6 +458,9 @@ class Pipeline:
             self.elapsed_per_case.append(main["meta"]["elapsed_s"] or 0)
         return complete
 
+    def _before_case(self) -> None:
+        """Give the dashboard a place to pause between cases."""
+
     def _worker(self, idx: int, q: "queue.Queue", failed: List[Dict[str, Any]], session=None) -> None:
         name = f"w{idx}"
         try:
@@ -465,6 +479,10 @@ class Pipeline:
             try:
                 row = q.get_nowait()
             except queue.Empty:
+                return
+            self._before_case()
+            if self.stop.is_set():
+                q.put(row)
                 return
             self.gate.acquire()
             cnr = row.get("cnr")
@@ -552,20 +570,17 @@ class Pipeline:
                 rows = []
                 self.stop.set()
         total_rows = len(rows)
-        seen, todo = set(), []
+        eligible = ordered_case_rows(rows)
+        todo = []
         done = self.store.completed_cnrs(scrape_mode=self.cfg.scrape_mode) if self.cfg.resume else set()
-        for r in rows:
-            cnr = r.get("cnr")
-            if not cnr or cnr in seen or not r.get("view_params"):
-                continue
-            seen.add(cnr)
-            if cnr in done:
+        for r in eligible[self.start_offset:]:
+            if r["cnr"] in done:
                 self.counters["skipped"] += 1
                 continue
             todo.append(r)
         if self.cfg.limit:
             todo = todo[: self.cfg.limit]
-        self.linked_seen |= seen
+        self.linked_seen.update(row["cnr"] for row in eligible)
         self.outcome.update({r["cnr"]: "pending" for r in todo})
         log.info("run %s: %d search rows, %d to scrape, %d skipped (resume)", self.run_id, total_rows, len(todo),
                  self.counters["skipped"])
@@ -596,6 +611,7 @@ class Pipeline:
         summary = {
             "run_id": self.run_id, "scrape_mode": self.cfg.scrape_mode,
             "search_rows": total_rows, "scheduled": len(todo), "ok": ok_n,
+            "starting_case": todo[0]["cnr"] if todo else None,
             "incomplete_final": sum(1 for v in self.outcome.values() if v == "incomplete"),
             "failed_final": len(failed_cnrs),
             "failed_cnrs": failed_cnrs, "skipped_resume": c["skipped"],

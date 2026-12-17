@@ -1,13 +1,16 @@
 """Portable coverage using synthetic case responses with the existing fake portal."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pymupdf
 
@@ -258,6 +261,14 @@ class TestCaptureModes(unittest.TestCase):
             sheet = client.get(f"/api/results/{FINAL_JUDGMENTS}/sheet").get_json()[0]
             self.assertIsNone(sheet["hearings"])
             self.assertTrue(sheet["mode_complete"])
+            headers = {"Origin": "http://localhost"}
+            for mode in modes:
+                rejected = client.post(f"/api/results/{mode}/save", json={}, headers=headers)
+                self.assertEqual(rejected.status_code, 409)
+                self.assertIn("All case data", rejected.get_json()["error"])
+            self.assertFalse((self.root / "case_library.sqlite3").exists())
+            published = client.post(f"/api/results/{COMPLETE}/save", json={}, headers=headers)
+            self.assertEqual(published.get_json(), {"written": 1})
 
     def test_api_validation_and_cli_defaults(self):
         from webapp import server
@@ -369,6 +380,146 @@ class TestCaptureModes(unittest.TestCase):
             self.assertEqual(client.post("/api/folders", json={"directory": "relative"}, headers=headers).status_code, 400)
             self.assertEqual(client.post("/api/folders", json={}).status_code, 403)
             self.assertEqual(server.job["state"], "Ready")
+
+    def test_dashboard_pause_waits_between_cases_and_resumes(self):
+        from webapp import server
+
+        pipe = server.BrowserPipeline(Config(), Location(), SearchSpec(), str(self.root / "paused"))
+        self.addCleanup(pipe.store.close)
+        rows = queue.Queue()
+        for cnr in ("first", "second"):
+            rows.put({"cnr": cnr})
+        first_started = threading.Event()
+        finish_first = threading.Event()
+        second_started = threading.Event()
+
+        def scrape(row):
+            if row["cnr"] == "first":
+                first_started.set()
+                if not finish_first.wait(5):
+                    raise RuntimeError("The test did not release the first case")
+            else:
+                second_started.set()
+            return []
+
+        headers = {"Origin": "http://localhost"}
+        with (patch.dict(server.job, {"state": "Running", "stage": "Case capture", "control": "test"}, clear=True),
+              patch("V2.pipeline.CaseScraper") as scraper,
+              patch.object(pipe, "_save", return_value=True),
+              server.app.test_client() as client):
+            scraper.return_value.scrape.side_effect = scrape
+            worker = threading.Thread(target=pipe._worker, args=(0, rows, [], Mock()), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(first_started.wait(3))
+                stale = client.post("/api/pause", json={"paused": True, "control": "old"}, headers=headers)
+                self.assertEqual(stale.status_code, 409)
+                pause = client.post("/api/pause", json={"paused": True, "control": "test"}, headers=headers)
+                self.assertEqual(pause.get_json()["state"], "Pausing")
+                keep_running = client.post("/api/pause", json={"paused": False, "control": "test"}, headers=headers)
+                self.assertEqual(keep_running.get_json()["state"], "Running")
+                self.assertFalse(second_started.is_set())
+                pause = client.post("/api/pause", json={"paused": True, "control": "test"}, headers=headers)
+                self.assertEqual(pause.get_json()["state"], "Pausing")
+                finish_first.set()
+                with server.lock:
+                    self.assertTrue(server.lock.wait_for(lambda: server.job["state"] == "Paused", timeout=3))
+                self.assertEqual(pipe.outcome, {"first": "ok"})
+                self.assertFalse(second_started.is_set())
+                resume = client.post("/api/pause", json={"paused": False, "control": "test"}, headers=headers)
+                self.assertEqual(resume.get_json()["state"], "Running")
+                self.assertTrue(second_started.wait(3))
+                worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(pipe.outcome, {"first": "ok", "second": "ok"})
+            finally:
+                finish_first.set()
+                pipe.stop.set()
+                with server.lock:
+                    server.lock.notify_all()
+                worker.join(timeout=3)
+
+    def test_cancelling_search_releases_the_run_without_capturing_cases(self):
+        from webapp import server
+
+        rows = [{"cnr": CNR, "case_number": "O.S./6/2023", "view_params": {"id": 1}}]
+        destination = self.root / "cancelled"
+        reservation = Mock()
+        headers = {"Origin": "http://localhost"}
+        with (patch.dict(server.job, {"state": "Starting", "limit": None}, clear=True),
+              patch.object(Pipeline, "search", return_value={"rows": rows, "attempts": 1, "total": 1}),
+              patch.object(Pipeline, "_new_session"),
+              patch.object(Pipeline, "_run_pool") as capture,
+              patch.object(server, "INPUT_TIMEOUT_SECONDS", 5),
+              ThreadPoolExecutor(max_workers=1) as executor,
+              server.app.test_client() as client):
+            worker = executor.submit(server.run, Config(), Location(), SearchSpec(), destination, reservation)
+            with server.lock:
+                self.assertTrue(server.lock.wait_for(lambda: server.job["state"] == "Choose limit", timeout=3))
+                selection = server.job["selection"]
+            stale = client.post("/api/cancel-search", json={"selection": "old"}, headers=headers)
+            self.assertEqual(stale.status_code, 409)
+            cancelled = client.post("/api/cancel-search", json={"selection": selection}, headers=headers)
+            self.assertEqual(cancelled.status_code, 200)
+            worker.result(timeout=3)
+            capture.assert_not_called()
+            reservation.close.assert_called_once()
+            status = client.get("/api/status").get_json()
+            self.assertEqual(status["state"], "Cancelled")
+            self.assertEqual(status["saved"], 0)
+            self.assertFalse((destination / "json" / "index.json").exists())
+
+    def test_dashboard_starts_at_selected_case_in_portal_order(self):
+        from webapp import server
+
+        rows = [
+            {"cnr": "first", "case_number": "O.S./1/2023", "view_params": {"id": 1}},
+            {"cnr": "second", "case_number": "O.S./6/2023", "view_params": {"id": 2}},
+            {"cnr": "second", "case_number": "O.S./6/2023", "view_params": {"id": 3}},
+            {"cnr": "unavailable", "case_number": "O.S./7/2023"},
+            {"cnr": "third", "case_number": "O.S./8/2023", "view_params": {"id": 4}},
+            {"cnr": "fourth", "case_number": "O.S./8/2023", "view_params": {"id": 5}},
+        ]
+        pipe = server.BrowserPipeline(Config(), Location(), SearchSpec(), str(self.root / "starting-case"))
+        self.addCleanup(pipe.store.close)
+        scheduled = []
+
+        def capture(cases, _):
+            scheduled.extend(row["cnr"] for row in cases)
+            pipe.outcome.update((cnr, "ok") for cnr in scheduled)
+            return []
+
+        with (patch.dict(server.job, {"state": "Running", "limit": None}, clear=True),
+              patch.object(Pipeline, "search", return_value={"rows": rows, "attempts": 1, "total": len(rows)}),
+              patch.object(pipe, "_new_session"),
+              patch.object(pipe, "_run_pool", side_effect=capture),
+              patch.object(server, "INPUT_TIMEOUT_SECONDS", 5),
+              ThreadPoolExecutor(max_workers=1) as executor,
+              server.app.test_client() as client):
+            pending = executor.submit(pipe.run)
+            with server.lock:
+                self.assertTrue(server.lock.wait_for(lambda: server.job["state"] == "Choose limit", timeout=3))
+            status = client.get("/api/status").get_json()
+            self.assertEqual(status["available"], 4)
+            self.assertNotIn("case_candidates", status)
+            headers = {"Origin": "http://localhost"}
+            payload = {"selection": status["selection"], "limit": 2}
+            for case, limit, message in (
+                ("O.S./7/2023", 2, "not found"),
+                ("O.S./8/2023", 2, "Enter the CNR"),
+                ("fourth", 2, "Only 1 case is"),
+            ):
+                rejected = client.post("/api/limit", json=dict(payload, starting_case=case, limit=limit), headers=headers)
+                self.assertEqual(rejected.status_code, 400)
+                self.assertIn(message, rejected.get_json()["error"])
+            accepted = client.post("/api/limit", json=dict(payload, starting_case="os/6/2023"), headers=headers)
+            self.assertEqual(accepted.status_code, 200)
+            summary = pending.result(timeout=3)
+            self.assertEqual(scheduled, ["second", "third"])
+            self.assertEqual(summary["starting_case"], "second")
+            self.assertEqual(summary["search_rows"], len(rows))
+            self.assertEqual(summary["scheduled"], 2)
+            self.assertEqual(client.get("/api/status").get_json()["starting_case"], "O.S./6/2023")
 
     def test_dashboard_and_other_process_share_capture_lock(self):
         from webapp import server

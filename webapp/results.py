@@ -90,11 +90,16 @@ def save_run(run):
         return jsonify(error="The run database is missing."), 404
     try:
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as conn:
-            finished = conn.execute("SELECT run_id FROM runs WHERE finished_at IS NOT NULL ORDER BY started_at, run_id").fetchall()
-            if not finished or conn.execute("SELECT 1 FROM runs WHERE finished_at IS NULL LIMIT 1").fetchone():
+            source_runs = conn.execute(
+                "SELECT run_id, finished_at, COALESCE(json_extract(args_json, '$.cfg.scrape_mode'), ?) "
+                "FROM runs ORDER BY started_at, run_id", (COMPLETE,)
+            ).fetchall()
+            if not source_runs or any(finished is None for _, finished, _ in source_runs):
                 return jsonify(error="This run has not finished."), 409
+            if any(mode != COMPLETE for _, _, mode in source_runs):
+                return jsonify(error="Save to DB is available for All case data runs only."), 409
         with closing(Store(str(OUTPUT / "case_library.sqlite3"))) as store:
-            written = sum(store.publish_run(str(source), run_id) for (run_id,) in finished)
+            written = sum(store.publish_run(str(source), run_id) for run_id, _, _ in source_runs)
     except (sqlite3.Error, OSError):
         return jsonify(error="Could not finish saving to the shared database. You can retry this run."), 503
     return jsonify(written=written)

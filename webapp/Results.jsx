@@ -43,7 +43,7 @@ export default function Results({sheet,job}){
       <label>Find a case<input type="search" placeholder={sheet?"Search all columns":"CNR or case number"} value={query} onChange={e=>{setQuery(e.target.value);setPage(0);}}/></label></div>
     {runs.error||cases.error?<p role="alert">Could not load saved cases. Refresh to retry.</p>:!runs.data?<p>Loading runs…</p>:!run?<p>Completed captures will appear here after export.</p>:!cases.data?<p>Loading cases…</p>:<>
       <p>Capture mode · {captureLabel(mode)}</p>
-      {exported && cases.data.some(row=>row.complete||row.mode_complete) && <SaveRun key={run} run={run}/>}
+      {mode==="complete" && exported && cases.data.some(row=>row.complete) && <SaveRun key={run} run={run}/>}
       {sheet?<AnalysisSheet key={run} rows={cases.data} run={run} mode={mode} exported={exported} query={query} setQuery={setQuery}/>:<>
       <p>{matches.length} matching {matches.length===1?"case":"cases"}</p>
       <div className="tableScroll" role="region" aria-label="Saved cases" tabIndex={0}><table><thead><tr>
